@@ -1,12 +1,45 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
+import { BUILD_STAMP } from '../buildInfo';
 
 interface PlatformLoaderProps {
   subtitle?: string;
 }
 
+/**
+ * A person must never be left staring at an endless loading bar.
+ * The automatic recovery in bootRecovery.ts reloads once after 20s; if that did not
+ * fix it, this screen offers a manual retry instead of spinning forever.
+ */
+async function forceRetry(): Promise<void> {
+  try {
+    const regs = await navigator.serviceWorker?.getRegistrations?.();
+    await Promise.all((regs || []).map((r) => r.unregister()));
+  } catch {
+    /* ignore */
+  }
+  try {
+    if ('caches' in window) {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k)));
+    }
+  } catch {
+    /* ignore */
+  }
+  try {
+    window.location.reload();
+  } catch {
+    /* ignore */
+  }
+}
+
 export function PlatformLoader({
   subtitle = 'جاري تحميل المنصة...',
 }: PlatformLoaderProps) {
+  const [stuck, setStuck] = useState(false);
+  useEffect(() => {
+    const t = window.setTimeout(() => setStuck(true), 22000);
+    return () => window.clearTimeout(t);
+  }, []);
   return (
     <div
       dir="rtl"
@@ -42,6 +75,29 @@ export function PlatformLoader({
           <p className="text-sm font-bold text-[#14532D] dark:text-[#BBF7D0] tracking-wide">
             {subtitle}
           </p>
+          {stuck && (
+            <div className="w-full flex flex-col items-center gap-3 pt-1">
+              <p className="text-xs font-bold text-[#166534] dark:text-[#86EFAC] text-center leading-relaxed">
+                التحميل بياخد وقت أطول من المعتاد. اضغط الزر لجرب تاني من غير الكاش.
+              </p>
+              <button
+                type="button"
+                onClick={() => void forceRetry()}
+                className="w-full rounded-xl bg-[#15803D] text-white text-sm font-extrabold py-3 px-4 shadow-[0_10px_24px_rgba(21,128,61,0.25)] active:scale-[0.99]"
+              >
+                إعادة المحاولة
+              </button>
+              <a
+                href="/"
+                className="text-[11px] font-bold text-[#15803D] dark:text-[#86EFAC] underline"
+              >
+                أو افتح الصفحة الرئيسية
+              </a>
+              <span className="text-[10px] font-mono text-[#4B5563] dark:text-[#9CA3AF]">
+                {BUILD_STAMP}
+              </span>
+            </div>
+          )}
         </div>
       </div>
     </div>
