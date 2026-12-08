@@ -123,6 +123,13 @@ export function translateTemplateMeta(
     fresh: { name: 'Fresh Cafe', tagline: 'Warm light cafe palette for coffee, desserts and drinks' },
     street: { name: 'Street Bold', tagline: 'Loud colours and thick borders for burgers and street food' },
     snow: { name: 'Snow Minimal', tagline: 'Clean white, thin lines, all focus on names and prices' },
+    shabrawy: { name: 'Fire', tagline: 'Warm black and fire orange: ticker, numbered deals, big photos and a bottom cart dock' },
+    saraya: { name: 'Saraya', tagline: 'White header, black hero with a round dish, yellow deals strip, overlapping photo cards and a sticky cart bar' },
+    noir: { name: 'Noir Gold', tagline: 'Luxury black glass with gold, animated hero, glass cards and a gold cart bar' },
+    classic1: { name: 'Classic (original)', tagline: 'The original classic platform look' },
+    swift: { name: 'Swift Light', tagline: 'Delivery-app look: slim bar, light hero, round category chips, two-column cards and a fixed bottom bar' },
+    akeel: { name: 'Luxe Light', tagline: 'Cream, gold and deep red with light/dark buttons, 2-column photo cards, size chips with live price, sticky order bar and QR' },
+    elegant: { name: 'Elegant No-Photo', tagline: 'Luxurious ivory & gold text-only menu, items and categories 2-by-2' },
   };
   return map[id] || { name: fallbackName, tagline: fallbackTagline };
 }

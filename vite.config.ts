@@ -5,9 +5,13 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
+// A short stamp of this build, shown on failure screens so a screenshot says which bundle ran.
+const BUILD_STAMP = new Date().toISOString().replace(/[-:]/g, '').slice(0, 13);
+
 export default defineConfig(() => {
   return {
     base: '/',
+    define: { __BUILD_STAMP__: JSON.stringify(BUILD_STAMP) },
     plugins: [
       react(),
       tailwindcss(),
@@ -93,7 +97,9 @@ export default defineConfig(() => {
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,woff,woff2}'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
+          navigateFallback: '/index.html',
           navigateFallbackDenylist: [/^\/api\//],
+          cleanupOutdatedCaches: true,
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
@@ -107,6 +113,28 @@ export default defineConfig(() => {
                 cacheableResponse: {
                   statuses: [0, 200],
                 },
+              },
+            },
+            {
+              // Public menu data: keep the last good copy so a returning visitor can open the
+              // menu with no connection. Network first, cache as the fallback.
+              urlPattern: /\/api\/public-stores\//,
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'gz-public-stores',
+                networkTimeoutSeconds: 5,
+                expiration: { maxEntries: 80, maxAgeSeconds: 60 * 60 * 24 * 30 },
+                cacheableResponse: { statuses: [0, 200] },
+              },
+            },
+            {
+              // Dish photos and logos: show them offline once they have been seen.
+              urlPattern: /^https:\/\/.*\.(?:png|jpe?g|webp|gif|svg|avif)(?:\?.*)?$/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'gz-images',
+                expiration: { maxEntries: 300, maxAgeSeconds: 60 * 60 * 24 * 60 },
+                cacheableResponse: { statuses: [0, 200] },
               },
             },
             {

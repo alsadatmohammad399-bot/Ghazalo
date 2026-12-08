@@ -142,6 +142,31 @@ export function sanitizeExternalUrl(raw?: string): string {
   return '';
 }
 
+/**
+ * Social profile links as owners actually type them: a full URL, a bare domain,
+ * "@handle" or just "handle". Returns a full https URL, or '' when unusable.
+ */
+export function normalizeSocialUrl(
+  raw: string | undefined,
+  platform: 'facebook' | 'instagram' | 'tiktok'
+): string {
+  const val = (raw || '').trim();
+  if (!val) return '';
+  if (/^https?:\/\//i.test(val)) return val;
+  const hosts: Record<string, string> = {
+    facebook: 'https://www.facebook.com/',
+    instagram: 'https://www.instagram.com/',
+    tiktok: 'https://www.tiktok.com/',
+  };
+  const handle = val.replace(/^@+/, '');
+  if (/^@/.test(val) || !/^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/.test(val)) {
+    if (/^[A-Za-z0-9._]{1,60}$/.test(handle)) {
+      return hosts[platform] + (platform === 'tiktok' ? '@' : '') + handle;
+    }
+  }
+  return sanitizeExternalUrl(val);
+}
+
 export function parseCoordinatesFromGoogleMapsUrl(
   rawUrl?: string
 ): { lat: number; lng: number } | null {

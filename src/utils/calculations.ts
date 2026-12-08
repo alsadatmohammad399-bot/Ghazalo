@@ -189,6 +189,54 @@ export interface ShopAccessState {
   isExpiringSoon: boolean;
   expiresAt: number;
   expirationDateFormatted: string;
+  /** True for demo / prospect-sample shops: always open, never paywalled. */
+  isDemo?: boolean;
+}
+
+/**
+ * Demo shops (his own samples and prospect demos). They are always live and never show the
+ * trial paywall, so a prospect opening a demo link never lands on a payment screen.
+ * Add a slug here to make a shop a demo; remove it to put the shop back behind the normal paywall.
+ * This is the only place the list lives.
+ */
+/**
+ * Per-shop trial end overrides (epoch ms). Only for a shop whose own server record cannot be edited
+ * from here (its snapshot is owned by the merchant login). Remove an entry once the real record is set.
+ */
+export const TRIAL_END_OVERRIDES: Record<string, number> = {
+  'dla-krshkr-m': 1796594400000, // دلع كرشك — trial ends 2026-12-07 00:00 Cairo
+};
+
+export function trialEndOverrideFor(shop?: Shop | null): number {
+  if (!shop) return 0;
+  const keys = [shop.storeSlug, shop.id]
+    .map((key) => String(key || '').trim().toLowerCase())
+    .filter(Boolean);
+  for (const key of keys) {
+    const value = TRIAL_END_OVERRIDES[key];
+    if (value) return value;
+  }
+  return 0;
+}
+
+export const DEMO_STORE_SLUGS: readonly string[] = [
+  'shaby', // شعبي - his own shop
+  'bytza-famyly', // بيتزا فاميلي - his own shop
+  // دلع كرشك (dla-krshkr-m) is a real shop with a real trial: it must expire on time, so it is not a demo.
+  'whmy', // حضرموت الشروق - prospect demo
+  'demo-nakheel', // مطعم النخيل - demo used in the explainer
+  'srytest8667', // سرايا تجربة - test shop
+  'tstrace221040', // تجربة - test shop
+];
+
+/** True when this shop is a demo: a `demo` flag on the shop data, or a slug in the list above. */
+export function isDemoStore(shop?: Shop | null): boolean {
+  if (!shop) return false;
+  if ((shop as unknown as { demo?: boolean }).demo === true) return true;
+  const keys = [shop.storeSlug, shop.id]
+    .map((key) => String(key || '').trim().toLowerCase())
+    .filter(Boolean);
+  return keys.some((key) => DEMO_STORE_SLUGS.includes(key));
 }
 
 export function formatArabicDate(timestamp?: number): string {
@@ -208,6 +256,7 @@ export function getShopAccessState(shop: Shop): ShopAccessState {
   const now = Date.now();
   const dayMs = 24 * 60 * 60 * 1000;
   const hourMs = 60 * 60 * 1000;
+
 
   if (shop.subscriptionStatus === 'suspended') {
     return {
@@ -283,9 +332,24 @@ export function getShopAccessState(shop: Shop): ShopAccessState {
     };
   }
 
-  // Trial period (7 days)
-  const trialEnds = shop.trialEndsAt || 0;
+  // Trial period (48 hours). A shop-level override wins over the record's own date.
+  const trialEnds = trialEndOverrideFor(shop) || shop.trialEndsAt || 0;
   if (!trialEnds || now >= trialEnds) {
+    // A demo shop with no trial on record stays open so a prospect never meets a payment screen.
+    // A real trial end always wins: once a shop has a trial date, the menu closes on that date,
+    // demo flag or not. A stop (suspended) and a paid period that ran out are handled above.
+    if (!trialEnds && isDemoStore(shop)) {
+      return {
+        isActive: true,
+        reason: 'active',
+        isDemo: true,
+        daysLeft: 0,
+        hoursLeft: 0,
+        isExpiringSoon: false,
+        expiresAt: trialEnds,
+        expirationDateFormatted: formatArabicDate(trialEnds),
+      };
+    }
     return {
       isActive: false,
       reason: 'trial_expired',
@@ -302,6 +366,7 @@ export function getShopAccessState(shop: Shop): ShopAccessState {
   return {
     isActive: true,
     reason: 'trial',
+    isDemo: isDemoStore(shop) || undefined,
     daysLeft,
     hoursLeft,
     isExpiringSoon: daysLeft <= 1,

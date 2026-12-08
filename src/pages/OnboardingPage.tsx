@@ -12,8 +12,10 @@ import {
 import { SofrtekLogo } from '../components/BrandLogo';
 import { MenuTemplateShowcase } from '../components/MenuTemplateShowcase';
 import { MultiMenuUploader } from '../components/MultiMenuUploader';
+import { newBranchesOnly, type DetectedBranch } from '../utils/branchDetect';
 import { StoreLocationPicker } from '../components/StoreLocationPicker';
 import {
+  createLocalShopWithProducts,
   createShopWithProducts,
   saveStoreCredentialRecord,
   saveUserProfile,
@@ -52,6 +54,28 @@ interface OnboardingPageProps {
 }
 
 const COUNTRIES = ['مصر', 'السعودية', 'الإمارات', 'الكويت', 'قطر', 'دولة أخرى'];
+
+interface ExtraBranchDraft {
+  name: string;
+  city: string;
+  address: string;
+  workFrom: string;
+  workTo: string;
+  workDays: string[];
+  googleMapsUrl: string;
+  latitude?: number;
+  longitude?: number;
+}
+
+const newExtraBranch = (idx: number): ExtraBranchDraft => ({
+  name: `الفرع ${idx + 2}`,
+  city: '',
+  address: '',
+  workFrom: '4م',
+  workTo: '2ص',
+  workDays: [...WORK_DAYS],
+  googleMapsUrl: '',
+});
 const MENU_LANGUAGES = ['العربية', 'English', 'العربية والإنجليزية', 'الفرنسية'];
 const WORK_DAYS = ['السبت', 'الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة'];
 const THEME_COLORS = [
@@ -85,6 +109,9 @@ export const OnboardingPage: React.FC<OnboardingPageProps> = ({
   const [nameEn, setNameEn] = useState('');
   const [storeSlug, setStoreSlug] = useState(() => normalizeStoreSlug(initialStoreSlug || ''));
   const [slugTouched, setSlugTouched] = useState(Boolean(initialStoreSlug));
+  // WhatsApp number that confirmed orders redirect to. Prefilled when signup used a phone,
+  // required for everyone so Gmail signups also get the WhatsApp redirect (Mohamed's rule).
+  const [waNumber, setWaNumber] = useState(initialContact && !initialContact.includes('@') ? initialContact.trim() : '');
 
   // Step 3
   const [branchCount, setBranchCount] = useState<'فرع واحد' | 'أكثر من فرع'>('فرع واحد');
@@ -96,6 +123,8 @@ export const OnboardingPage: React.FC<OnboardingPageProps> = ({
   const [workFrom, setWorkFrom] = useState('4م');
   const [workTo, setWorkTo] = useState('2ص');
   const [workDays, setWorkDays] = useState<string[]>([...WORK_DAYS]);
+  // Extra branches (2..N) when "أكثر من فرع" is picked. Branch 1 stays the main fields above.
+  const [extraBranches, setExtraBranches] = useState<ExtraBranchDraft[]>([]);
 
   // Step 4: Appearance, Templates & Logo
   const logoInputRef = useRef<HTMLInputElement | null>(null);
@@ -113,7 +142,7 @@ export const OnboardingPage: React.FC<OnboardingPageProps> = ({
   const [acceptOrders, setAcceptOrders] = useState(true);
   const [paymentMethods, setPaymentMethods] = useState<string[]>(['نقداً', 'فودافون كاش']);
   const [deliveryFeeInput, setDeliveryFeeInput] = useState('20');
-  const [deliveryTimeInput, setDeliveryTimeInput] = useState('30-45 دقيقة');
+  const [deliveryTimeInput, setDeliveryTimeInput] = useState('');
   const [bio, setBio] = useState('');
 
   // Step 6 (AI Extraction)
@@ -157,6 +186,28 @@ export const OnboardingPage: React.FC<OnboardingPageProps> = ({
     );
   };
 
+  const addExtraBranch = () => setExtraBranches((prev) => [...prev, newExtraBranch(prev.length)]);
+
+  const removeExtraBranch = (idx: number) =>
+    setExtraBranches((prev) => prev.filter((_, i) => i !== idx));
+
+  const updateExtraBranch = (idx: number, patch: Partial<ExtraBranchDraft>) =>
+    setExtraBranches((prev) => prev.map((b, i) => (i === idx ? { ...b, ...patch } : b)));
+
+  const toggleExtraBranchDay = (idx: number, day: string) =>
+    setExtraBranches((prev) =>
+      prev.map((b, i) =>
+        i === idx
+          ? {
+              ...b,
+              workDays: b.workDays.includes(day)
+                ? b.workDays.filter((d) => d !== day)
+                : [...b.workDays, day],
+            }
+          : b
+      )
+    );
+
   const togglePaymentMethod = (method: string) => {
     setPaymentMethods((prev) =>
       prev.includes(method) ? prev.filter((m) => m !== method) : [...prev, method]
@@ -177,6 +228,35 @@ export const OnboardingPage: React.FC<OnboardingPageProps> = ({
     });
   };
 
+  // Address(es) printed on the uploaded menu fill the branch fields automatically (phones are not used).
+  const handleDetectedBranches = (found: DetectedBranch[]): number => {
+    const existing = [
+      ...(address.trim() ? [{ name: 'الفرع الرئيسي', address: address.trim() }] : []),
+      ...extraBranches.map((b) => ({ name: b.name, address: b.address })),
+    ];
+    const fresh = newBranchesOnly(existing, found);
+    if (fresh.length === 0) return 0;
+    let rest = fresh;
+    if (!address.trim()) {
+      setAddress(fresh[0].address);
+      if (!city.trim() && fresh[0].city) setCity(fresh[0].city);
+      rest = fresh.slice(1);
+    }
+    if (rest.length > 0) {
+      setBranchCount('أكثر من فرع');
+      setExtraBranches((prev) => [
+        ...prev,
+        ...rest.map((b, i) => ({
+          ...newExtraBranch(prev.length + i),
+          name: `الفرع ${prev.length + i + 2}`,
+          city: '',
+          address: b.address,
+        })),
+      ]);
+    }
+    return fresh.length;
+  };
+
   const handleFinish = async (skipItems: boolean) => {
     setSavingShop(true);
     setAiError('');
@@ -187,12 +267,10 @@ export const OnboardingPage: React.FC<OnboardingPageProps> = ({
         normalizeStoreSlug(nameEn) ||
         normalizeStoreSlug(nameAr) ||
         `store-${Date.now().toString().slice(-5)}`;
-      const cleanPhone =
-        initialContact && !initialContact.includes('@') ? initialContact.trim() : '';
+      const cleanPhone = waNumber.trim();
       const parsedDeliveryFee = Math.max(0, Number(deliveryFeeInput) || 0);
 
-      const { shop: newShop, products: createdProducts } = await createShopWithProducts(
-        {
+      const shopDraft = {
           ownerId,
           storeSlug: derivedSlug,
           nameAr: nameAr.trim() || 'متجري الجديد',
@@ -200,6 +278,42 @@ export const OnboardingPage: React.FC<OnboardingPageProps> = ({
           country,
           menuLanguage,
           branchCount,
+          ...(branchCount === 'أكثر من فرع'
+            ? {
+                branches: [
+                  {
+                    name: 'الفرع الرئيسي',
+                    city: city.trim(),
+                    address: address.trim(),
+                    workFrom,
+                    workTo,
+                    workDays,
+                    googleMapsUrl: googleMapsUrl.trim(),
+                    ...(typeof latitude === 'number' &&
+                    typeof longitude === 'number' &&
+                    Number.isFinite(latitude) &&
+                    Number.isFinite(longitude)
+                      ? { latitude, longitude }
+                      : {}),
+                  },
+                  ...extraBranches.map((b, i) => ({
+                    name: b.name.trim() || `الفرع ${i + 2}`,
+                    city: b.city.trim(),
+                    address: b.address.trim(),
+                    workFrom: b.workFrom,
+                    workTo: b.workTo,
+                    workDays: b.workDays,
+                    googleMapsUrl: b.googleMapsUrl.trim(),
+                    ...(typeof b.latitude === 'number' &&
+                    typeof b.longitude === 'number' &&
+                    Number.isFinite(b.latitude) &&
+                    Number.isFinite(b.longitude)
+                      ? { latitude: b.latitude, longitude: b.longitude }
+                      : {}),
+                  })),
+                ],
+              }
+            : {}),
           city: city.trim(),
           address: address.trim(),
           googleMapsUrl: googleMapsUrl.trim(),
@@ -223,29 +337,46 @@ export const OnboardingPage: React.FC<OnboardingPageProps> = ({
           whatsapp: cleanPhone,
           coverImage,
           isOpen: true,
-          plan: 'تجريبي 7 أيام',
+          plan: 'تجريبي 48 ساعة',
           deliveryFee: parsedDeliveryFee,
           freeDelivery: parsedDeliveryFee === 0,
           freeDeliveryMinOrder: 0,
-          deliveryTime: deliveryTimeInput.trim() || '30-45 دقيقة',
+          deliveryTime: deliveryTimeInput.trim(),
           enableServiceFee: false,
           serviceFeePct: 0,
           enableVat: false,
           vatPct: 0,
           enablePackagingFee: false,
           packagingFee: 0,
-        },
-        itemsToSave
-      );
+      };
 
-      await saveUserProfile({
-        uid: ownerId,
-        fullName: ownerName || 'تاجر',
-        email: ownerEmail,
-        phone: cleanPhone,
-        country,
-        defaultShopId: newShop.id,
-      });
+      let newShop: Shop;
+      let createdProducts: Product[];
+      try {
+        const created = await createShopWithProducts(shopDraft, itemsToSave);
+        newShop = created.shop;
+        createdProducts = created.products;
+      } catch (shopCreateError) {
+        // Firestore can reject the write (for example when the account email is not
+        // verified yet). Fall back to the local + server store so signup always completes.
+        console.warn('Firestore shop create failed; using local fallback', shopCreateError);
+        const fallback = createLocalShopWithProducts(shopDraft, itemsToSave);
+        newShop = fallback.shop;
+        createdProducts = fallback.products;
+      }
+
+      try {
+        await saveUserProfile({
+          uid: ownerId,
+          fullName: ownerName || 'تاجر',
+          email: ownerEmail,
+          phone: cleanPhone,
+          country,
+          defaultShopId: newShop.id,
+        });
+      } catch (profileError) {
+        console.warn('Saving the user profile failed; continuing signup', profileError);
+      }
 
       const finalSlug = newShop.storeSlug || derivedSlug;
       try {
@@ -278,7 +409,7 @@ export const OnboardingPage: React.FC<OnboardingPageProps> = ({
       }
 
       try {
-        await fetch('/api/store-auth/register', {
+        const regRes = await fetch('/api/store-auth/register', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -291,6 +422,11 @@ export const OnboardingPage: React.FC<OnboardingPageProps> = ({
             ...(initialPassword ? { password: initialPassword } : {}),
           }),
         });
+        // Store the real merchant token so public-menu syncs are accepted by the server.
+        const regData = (await regRes.json().catch(() => null)) as { token?: string } | null;
+        if (regData?.token) {
+          setAuthSessionStorage(finalSlug, regData.token);
+        }
       } catch {
         // non-blocking
       }
@@ -301,7 +437,11 @@ export const OnboardingPage: React.FC<OnboardingPageProps> = ({
 
       onCompleted(newShop, createdProducts);
     } catch (err: unknown) {
-      setAiError(err instanceof Error ? err.message : 'تعذر حفظ المتجر');
+      // Never show raw technical errors (they can leak account details like the email).
+      console.error('Onboarding save failed', err);
+      setAiError(
+        'حصلت مشكلة أثناء حفظ المتجر. اتأكد من الإنترنت وجرّب مرة تانية، ولو المشكلة استمرت كلمنا على واتساب 01015861991 وهنظبطهالك فوراً.'
+      );
     } finally {
       setSavingShop(false);
     }
@@ -327,6 +467,21 @@ export const OnboardingPage: React.FC<OnboardingPageProps> = ({
 
       <main className="flex-1 w-full max-w-[560px] mx-auto px-4 py-4 pb-20 flex flex-col gap-3.5">
         <div className="sf-card p-5 sm:p-6 space-y-5">
+          {/* Skip ahead: address, hours, look and payment can be set later from the dashboard */}
+          {step >= 3 && step <= 5 && (
+            <button
+              type="button"
+              data-testid="onboarding-skip-to-menu"
+              onClick={() => {
+                setStepError('');
+                setStep(6);
+              }}
+              className="w-full text-center text-xs font-extrabold text-[#15803D] dark:text-[#86EFAC] bg-[#DCFCE7] dark:bg-[#173323] rounded-full py-2 px-3"
+            >
+              تخطي الباقي وروح لإضافة الأصناف (تقدر تعدل الباقي بعدين)
+            </button>
+          )}
+
           {/* Step 1: Welcome */}
           {step === 1 && (
             <div className="text-center space-y-4 pt-4">
@@ -335,7 +490,7 @@ export const OnboardingPage: React.FC<OnboardingPageProps> = ({
               </div>
               <h1 className="text-[28px] font-extrabold leading-tight">أهلاً بيك</h1>
               <p className="text-sm font-semibold text-[#4B5B52] dark:text-[#A3B5AA]">
-                خلال دقائق قليلة هنعمل المنيو الخاص بيك بتجربة مجانية 7 أيام.
+                خلال دقائق قليلة هنعمل المنيو الخاص بيك بتجربة مجانية 48 ساعة.
               </p>
               <div className="flex flex-col gap-2.5 pt-2">
                 <button
@@ -418,6 +573,18 @@ export const OnboardingPage: React.FC<OnboardingPageProps> = ({
                   />
                 </div>
                 <div>
+                  <label className="block text-xs font-extrabold mb-1">رقم واتساب الطلبات</label>
+                  <input
+                    type="tel"
+                    dir="ltr"
+                    value={waNumber}
+                    onChange={(e) => setWaNumber(e.target.value)}
+                    placeholder="01xxxxxxxxx"
+                    className="sf-inp text-left"
+                  />
+                  <p className="text-[11px] font-bold mt-1 text-[#3F6B4F]">الطلبات هتتحول على الرقم ده بعد ما العميل يأكد. لازم يكون واتساب شغال.</p>
+                </div>
+                <div>
                   <label className="block text-xs font-extrabold mb-1">اسم النشاط بالإنجليزي</label>
                   <input
                     type="text"
@@ -472,7 +639,12 @@ export const OnboardingPage: React.FC<OnboardingPageProps> = ({
                     <button
                       key={option}
                       type="button"
-                      onClick={() => setBranchCount(option)}
+                      onClick={() => {
+                        setBranchCount(option);
+                        if (option === 'أكثر من فرع') {
+                          setExtraBranches((prev) => (prev.length ? prev : [newExtraBranch(0)]));
+                        }
+                      }}
                       className={branchCount === option ? 'sf-chip-on' : 'sf-chip'}
                     >
                       {option}
@@ -480,6 +652,12 @@ export const OnboardingPage: React.FC<OnboardingPageProps> = ({
                   ))}
                 </div>
               </div>
+
+              {branchCount === 'أكثر من فرع' && (
+                <div className="text-xs font-extrabold text-[#15803D] dark:text-[#4ADE80]">
+                  الفرع الرئيسي (الأساسي)
+                </div>
+              )}
 
               <div className="space-y-3">
                 <div>
@@ -563,6 +741,119 @@ export const OnboardingPage: React.FC<OnboardingPageProps> = ({
                   }}
                 />
               </div>
+
+              {branchCount === 'أكثر من فرع' && (
+                <div className="space-y-3">
+                  {extraBranches.map((branch, idx) => (
+                    <div
+                      key={idx}
+                      className="rounded-[18px] border border-[#CFE3D5] dark:border-[#2C3D32] bg-[#F6FBF7] dark:bg-[#173323]/60 p-3.5 space-y-2.5"
+                    >
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={branch.name}
+                          onChange={(e) => updateExtraBranch(idx, { name: e.target.value })}
+                          placeholder={`الفرع ${idx + 2}`}
+                          className="sf-inp flex-1"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => removeExtraBranch(idx)}
+                          aria-label="حذف الفرع"
+                          title="حذف الفرع"
+                          className="w-9 h-9 shrink-0 rounded-[12px] bg-[#FEE2E2] dark:bg-[#3F1D1D] text-[#B91C1C] dark:text-[#FCA5A5] flex items-center justify-center"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-extrabold mb-1">المدينة</label>
+                        <input
+                          type="text"
+                          value={branch.city}
+                          onChange={(e) => updateExtraBranch(idx, { city: e.target.value })}
+                          placeholder="القاهرة"
+                          className="sf-inp"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-extrabold mb-1">العنوان</label>
+                        <input
+                          type="text"
+                          value={branch.address}
+                          onChange={(e) => updateExtraBranch(idx, { address: e.target.value })}
+                          placeholder="الشارع والمنطقة"
+                          className="sf-inp"
+                        />
+                      </div>
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-xs font-extrabold mb-1">وقت العمل من</label>
+                          <input
+                            type="text"
+                            value={branch.workFrom}
+                            onChange={(e) => updateExtraBranch(idx, { workFrom: e.target.value })}
+                            className="sf-inp"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-extrabold mb-1">إلى</label>
+                          <input
+                            type="text"
+                            value={branch.workTo}
+                            onChange={(e) => updateExtraBranch(idx, { workTo: e.target.value })}
+                            className="sf-inp"
+                          />
+                        </div>
+                      </div>
+                      <div className="space-y-2">
+                        <label className="block text-xs font-extrabold">أيام العمل</label>
+                        <div className="flex flex-wrap gap-2">
+                          {WORK_DAYS.map((day) => {
+                            const checked = branch.workDays.includes(day);
+                            return (
+                              <button
+                                key={day}
+                                type="button"
+                                onClick={() => toggleExtraBranchDay(idx, day)}
+                                className={checked ? 'sf-chip-on text-xs' : 'sf-chip text-xs'}
+                              >
+                                {checked && '✓ '}
+                                {day}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                      <StoreLocationPicker
+                        latitude={branch.latitude}
+                        longitude={branch.longitude}
+                        googleMapsUrl={branch.googleMapsUrl}
+                        shopName={nameAr}
+                        city={branch.city}
+                        address={branch.address}
+                        heightClass="h-40"
+                        onChange={(next) =>
+                          updateExtraBranch(idx, {
+                            latitude: next.latitude,
+                            longitude: next.longitude,
+                            googleMapsUrl: next.googleMapsUrl,
+                          })
+                        }
+                      />
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={addExtraBranch}
+                    className="w-full py-3 rounded-[14px] border-2 border-dashed border-[#15803D]/50 text-[#15803D] dark:text-[#4ADE80] text-sm font-extrabold inline-flex items-center justify-center gap-1.5 hover:bg-[#15803D]/5"
+                  >
+                    <Plus className="w-4 h-4" />
+                    أضف فرع آخر
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
@@ -832,6 +1123,7 @@ export const OnboardingPage: React.FC<OnboardingPageProps> = ({
                 disabled={savingShop}
                 onExtractedChunk={handleExtractedChunk}
                 onBusyChange={setAiProcessing}
+                onBranchesDetected={handleDetectedBranches}
               />
 
               {aiError && (
@@ -1001,6 +1293,13 @@ export const OnboardingPage: React.FC<OnboardingPageProps> = ({
                   if (step === 2 && !nameAr.trim()) {
                     setStepError('يرجى إدخال اسم النشاط أو المطعم بالعربي أولاً.');
                     return;
+                  }
+                  if (step === 2) {
+                    const d = waNumber.replace(/[^0-9]/g, '');
+                    if (!(/^01\d{9}$/.test(d) || /^201\d{9}$/.test(d))) {
+                      setStepError('اكتب رقم واتساب صحيح (مثال: 01012345678) عشان الطلبات توصلك عليه.');
+                      return;
+                    }
                   }
                   setStepError('');
                   setStep((s) => s + 1);

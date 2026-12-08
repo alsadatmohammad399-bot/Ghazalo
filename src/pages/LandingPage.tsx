@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   ExternalLink,
@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import { GhazaloLogo } from '../components/BrandLogo';
+import { LuxeTicker } from '../components/LuxeTicker';
 import { AuthFormPanel, type AuthSuccessMeta } from '../components/AuthFormPanel';
 import { PWAInstallButton } from '../components/PWAInstallButton';
 import { DEMO_PROJECTS } from '../data/demoProjects';
@@ -144,6 +145,24 @@ const MOCKUP_MENU_ITEMS = [
   },
 ];
 
+/** The first headline a visitor sees keeps moving: a slow sheen sweeps across the words. */
+const HERO_ANIM_CSS = `
+@keyframes lxSheen{0%{background-position:0% 50%}100%{background-position:200% 50%}}
+.lx-anim-h1{background-image:linear-gradient(100deg,#14201A 0%,#14201A 34%,#15803D 50%,#14201A 66%,#14201A 100%);background-size:220% 100%;-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;color:transparent;animation:lxSheen 6.5s linear infinite}
+.dark .lx-anim-h1{background-image:linear-gradient(100deg,#E8F2EB 0%,#E8F2EB 34%,#4ADE80 50%,#E8F2EB 66%,#E8F2EB 100%)}
+@media(prefers-reduced-motion:reduce){.lx-anim-h1{animation:none;background:none;-webkit-text-fill-color:currentColor;color:inherit}}
+@keyframes lxBob{0%,100%{transform:translateY(0)}50%{transform:translateY(-4px)}}
+@keyframes lxGlow{0%,100%{box-shadow:0 10px 26px rgba(21,128,61,.22)}50%{box-shadow:0 16px 34px rgba(21,128,61,.38)}}
+.lx-bob{animation:lxBob 2.9s ease-in-out infinite;will-change:transform}
+.lx-bob.d1{animation-delay:.38s}
+.lx-bob.d2{animation-delay:.76s}
+.lx-bob-glow{animation:lxBob 2.9s ease-in-out infinite,lxGlow 2.9s ease-in-out infinite;will-change:transform}
+.lx-bob-glow.d1{animation-delay:.38s,.38s}
+.lx-reveal{opacity:0;transform:translateY(22px);transition:opacity .62s cubic-bezier(.22,.61,.36,1),transform .62s cubic-bezier(.22,.61,.36,1);will-change:opacity,transform}
+.lx-reveal.lx-on{opacity:1;transform:none;will-change:auto}
+@media(prefers-reduced-motion:reduce){.lx-bob,.lx-bob-glow{animation:none!important;transform:none!important}}
+`;
+
 export const LandingPage: React.FC<LandingPageProps> = ({
   darkMode,
   onToggleDarkMode,
@@ -155,6 +174,37 @@ export const LandingPage: React.FC<LandingPageProps> = ({
   onAuthComplete,
   onStoreLoginSuccess,
 }) => {
+
+  // Sections slide in as he scrolls. Added from JS so nothing is ever hidden when this cannot run.
+  const revealRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const root = revealRef.current;
+    if (!root) return;
+    if (typeof IntersectionObserver === 'undefined') return;
+    try {
+      if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    } catch {
+      /* no matchMedia: keep the animation */
+    }
+    const sections = Array.from(root.querySelectorAll('section'));
+    if (!sections.length) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) {
+            entry.target.classList.add('lx-on');
+            io.unobserve(entry.target);
+          }
+        });
+      },
+      { threshold: 0.1, rootMargin: '0px 0px -6% 0px' }
+    );
+    sections.forEach((section) => {
+      section.classList.add('lx-reveal');
+      io.observe(section);
+    });
+    return () => io.disconnect();
+  }, []);
   const { isEn } = useUiLang();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -205,9 +255,12 @@ export const LandingPage: React.FC<LandingPageProps> = ({
 
   return (
     <div
+      ref={revealRef}
       dir={isEn ? 'ltr' : 'rtl'}
       className="min-h-screen bg-[#FFFFFF] dark:bg-[#0F1712] text-[#14201A] dark:text-[#E8F2EB]"
     >
+      <style>{HERO_ANIM_CSS}</style>
+      <LuxeTicker variant="brand" />
       {/* Top Navbar: 3 Clean Zones */}
       <header className="sticky top-0 z-40 bg-[#FFFFFF]/95 dark:bg-[#0F1712]/95 backdrop-blur-md border-b border-[#CFE3D5] dark:border-[#2C3D32]">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-6">
@@ -280,7 +333,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             <button
               type="button"
               onClick={openSignupModal}
-              className="px-4 sm:px-5 h-10 rounded-full bg-[#15803D] hover:bg-[#166534] text-white font-extrabold text-xs sm:text-sm shadow-xs transition-colors whitespace-nowrap shrink-0"
+              className="lx-bob px-4 sm:px-5 h-10 rounded-full bg-[#15803D] hover:bg-[#166534] text-white font-extrabold text-xs sm:text-sm shadow-xs transition-colors whitespace-nowrap shrink-0"
             >
               {tx(isEn, 'ابدأ مجاناً', 'Start Free')}
             </button>
@@ -305,12 +358,12 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             <div className="flex items-center justify-center lg:justify-start gap-2 text-xs font-extrabold text-[#15803D] dark:text-[#4ADE80]">
               <span>Ghazalo غزالو</span>
               <span aria-hidden="true">·</span>
-              <span>{tx(isEn, 'تجربة مجانية 7 أيام', '7-Day Free Trial')}</span>
+              <span>{tx(isEn, 'تجربة مجانية 48 ساعة', '48-Hour Free Trial')}</span>
               <span aria-hidden="true">·</span>
               <span>{tx(isEn, 'بدون عمولة', 'Zero Commission')}</span>
             </div>
 
-            <h1 className="text-3xl sm:text-4xl lg:text-5xl font-extrabold text-[#14201A] dark:text-white leading-[1.28] [text-wrap:balance]">
+            <h1 className="lx-anim-h1 text-3xl sm:text-4xl lg:text-5xl font-extrabold text-[#14201A] dark:text-white leading-[1.28] [text-wrap:balance]">
               {tx(
                 isEn,
                 'صاحب مطعم أو كافيه؟ المنيو بتاعك لسه PDF على الواتساب؟',
@@ -330,15 +383,15 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               <button
                 type="button"
                 onClick={openSignupModal}
-                className="px-7 py-4 rounded-full bg-[#15803D] hover:bg-[#166534] text-white font-extrabold text-sm sm:text-base shadow-[0_12px_30px_rgba(21,128,61,0.28)] transition-all whitespace-nowrap shrink-0"
+                className="lx-bob-glow px-7 py-4 rounded-full bg-[#15803D] hover:bg-[#166534] text-white font-extrabold text-sm sm:text-base shadow-[0_12px_30px_rgba(21,128,61,0.28)] transition-all whitespace-nowrap shrink-0"
               >
-                {tx(isEn, 'اعمل منيو مطعمك مجاناً - 7 أيام', 'Create Your Menu Free - 7 Days')}
+                {tx(isEn, 'اعمل منيو مطعمك مجاناً - 48 ساعة', 'Create Your Menu Free - 48 Hours')}
               </button>
 
               <button
                 type="button"
                 onClick={openLoginModal}
-                className="px-6 py-4 rounded-full bg-[#FFFFFF] dark:bg-[#18231C] hover:bg-[#DCFCE7] dark:hover:bg-[#173323] text-[#15803D] dark:text-[#BBF7D0] border-2 border-[#15803D] font-extrabold text-sm sm:text-base transition-colors whitespace-nowrap shrink-0"
+                className="lx-bob d1 px-6 py-4 rounded-full bg-[#FFFFFF] dark:bg-[#18231C] hover:bg-[#DCFCE7] dark:hover:bg-[#173323] text-[#15803D] dark:text-[#BBF7D0] border-2 border-[#15803D] font-extrabold text-sm sm:text-base transition-colors whitespace-nowrap shrink-0"
               >
                 {tx(isEn, 'تسجيل الدخول', 'Login')}
               </button>
@@ -346,7 +399,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               <button
                 type="button"
                 onClick={openLiveDemo}
-                className="px-6 py-4 rounded-full bg-[#FFFFFF]/80 dark:bg-[#18231C] hover:bg-[#DCFCE7] dark:hover:bg-[#173323] text-[#14201A] dark:text-[#E8F2EB] border border-[#CFE3D5] dark:border-[#2C3D32] font-extrabold text-sm sm:text-base transition-colors whitespace-nowrap shrink-0"
+                className="lx-bob d2 px-6 py-4 rounded-full bg-[#FFFFFF]/80 dark:bg-[#18231C] hover:bg-[#DCFCE7] dark:hover:bg-[#173323] text-[#14201A] dark:text-[#E8F2EB] border border-[#CFE3D5] dark:border-[#2C3D32] font-extrabold text-sm sm:text-base transition-colors whitespace-nowrap shrink-0"
               >
                 {tx(isEn, 'شوف نموذج حي', 'View Live Demo')}
               </button>
@@ -635,8 +688,8 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             <p className="text-sm sm:text-base font-semibold text-[#4B5B52] dark:text-[#A3B5AA]">
               {tx(
                 isEn,
-                'ابدأ مجاناً 7 أيام بكل المميزات بدون عمولة على الطلبات',
-                'Start with a 7-day free trial with all features unlocked and zero commission'
+                'ابدأ مجاناً 48 ساعة بكل المميزات بدون عمولة على الطلبات',
+                'Start with a 48-hour free trial with all features unlocked and zero commission'
               )}
             </p>
           </div>
@@ -648,15 +701,15 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 <div className="text-sm sm:text-base font-extrabold text-[#14201A] dark:text-[#E8F2EB]">
                   {tx(
                     isEn,
-                    'الحالة الحالية: فترة تجريبية مجانية (7 أيام)',
-                    'Current Status: 7-Day Free Trial'
+                    'الحالة الحالية: فترة تجريبية مجانية (48 ساعة)',
+                    'Current Status: 48-Hour Free Trial'
                   )}
                 </div>
                 <div className="text-xs font-bold text-[#14532D] dark:text-[#BBF7D0]">
                   {tx(
                     isEn,
-                    'الأيام المتبقية: 7 يوم · بدون بطاقة بنكية وبدون عمولة',
-                    '7 days full access · No credit card · Zero commission'
+                    'المتبقي: 48 ساعة · بدون بطاقة بنكية وبدون عمولة',
+                    '48 hours full access · No credit card · Zero commission'
                   )}
                 </div>
               </div>
@@ -665,7 +718,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 onClick={openSignupModal}
                 className="px-5 py-2.5 rounded-full bg-[#15803D] hover:bg-[#166534] text-white font-extrabold text-xs sm:text-sm whitespace-nowrap shrink-0 transition-colors"
               >
-                {tx(isEn, 'ابدأ 7 أيام مجاناً', 'Start 7-Day Free Trial')}
+                {tx(isEn, 'ابدأ 48 ساعة مجاناً', 'Start 48-Hour Free Trial')}
               </button>
             </div>
 
@@ -675,10 +728,10 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               <div className="rounded-2xl p-5 bg-[#F6FBF7] dark:bg-[#0F1712] border border-[#CFE3D5] dark:border-[#2C3D32] flex flex-col justify-between gap-4 text-center">
                 <div className="space-y-1.5">
                   <div className="text-sm font-extrabold text-[#4B5B52] dark:text-[#A3B5AA]">
-                    {tx(isEn, 'فترة تجريبية (7 أيام)', 'Free Trial (7 days)')}
+                    {tx(isEn, 'فترة تجريبية (48 ساعة)', 'Free Trial (48 hours)')}
                   </div>
                   <div className="text-2xl font-extrabold text-[#15803D] dark:text-[#4ADE80] tabular-nums">
-                    {tx(isEn, '0 جنيه / أسبوع', '0 EGP / 7d')}
+                    {tx(isEn, '0 جنيه / 48 ساعة', '0 EGP / 48h')}
                   </div>
                   <p className="text-xs font-semibold text-[#4B5B52] dark:text-[#A3B5AA]">
                     {tx(isEn, 'منيو إلكتروني + QR + كاشير POS', 'Digital Menu + QR + Cashier POS')}
@@ -1237,7 +1290,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 onClick={openSignupModal}
                 className="sf-btn-primary w-full text-sm"
               >
-                {tx(isEn, 'ابدأ 7 أيام مجاناً', 'Start 7 Days Free')}
+                {tx(isEn, 'ابدأ 48 ساعة مجاناً', 'Start 48 Hours Free')}
               </button>
             </div>
           </div>

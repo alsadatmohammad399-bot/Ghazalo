@@ -56,6 +56,31 @@ function TemplateMiniWireframe({
     );
   }
 
+  if (id === 'elegant') {
+    return (
+      <div className="h-16 rounded-xl bg-[#F8F5EC] dark:bg-[#12100C] border border-[#E6DDC3] dark:border-[#3A3222] p-1.5 grid grid-cols-2 gap-1.5 overflow-hidden">
+        {[0, 1].map((idx) => (
+          <div
+            key={idx}
+            className="rounded-lg bg-[#FFFDF6] dark:bg-[#1C1913] border border-[#E6DDC3] dark:border-[#3A3222] p-1.5 flex flex-col justify-between"
+          >
+            <div className="space-y-1">
+              <span className="block h-1.5 w-9 rounded-full bg-[#2E2A1E]/50 dark:bg-[#F3ECDC]/50" />
+              <span style={{ backgroundColor: accentHex }} className="block h-px w-4 opacity-70" />
+            </div>
+            <div className="flex items-center justify-between gap-1">
+              <span style={{ backgroundColor: accentHex }} className="h-1.5 w-5 rounded-full opacity-80" />
+              <span
+                style={{ borderColor: accentHex }}
+                className="w-3.5 h-3.5 rounded-full border-[1.5px] shrink-0"
+              />
+            </div>
+          </div>
+        ))}
+      </div>
+    );
+  }
+
   if (id === 'modern') {
     return (
       <div className="h-16 rounded-xl bg-[#14201A] border border-[#2C3D32] p-1.5 flex flex-col justify-between overflow-hidden">

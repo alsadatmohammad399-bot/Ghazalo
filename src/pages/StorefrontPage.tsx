@@ -1,5 +1,38 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { toWhatsAppNumber } from '../utils/phone';
+import { trackMenuEvent } from '../utils/menuAnalytics';
+import { luxePreviewFlag } from '../utils/luxeFlag';
+
+/** Preview-only menu layout: one big bold heading per section, items two per row. */
+const LUXE_MENU_CSS = `
+.lx-sec-h{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin:26px 0 14px;padding-bottom:10px;border-bottom:1px solid rgba(198,160,80,.4)}
+.lx-sec-h .lx-sec-t{font-size:1.5rem;font-weight:900;letter-spacing:-.01em;line-height:1.25;color:inherit}
+.lx-sec-h .lx-sec-n{font-size:.72rem;font-weight:800;color:#8A6A1C;white-space:nowrap}
+.lx-grid2{display:grid;grid-template-columns:1fr;gap:14px;align-items:stretch}
+.lx-grid2>*{min-width:0}
+.sry-cathead h3,.nr-cathead h3,.shb-cathead h3,.ak-cathead h2{font-size:1.5rem!important;font-weight:900!important;letter-spacing:-.01em;line-height:1.25}
+/* Phones: two columns for the categories and for the items, big bold section headings, rows kept level. */
+@media(max-width:640px){
+.sry-grid,.nr-grid,.shb-grid,.ak-grid,.lx-grid2{grid-template-columns:1fr 1fr!important;gap:10px!important;align-items:stretch!important}
+.sry-grid>*,.nr-grid>*,.shb-grid>*,.ak-grid>*,.lx-grid2>*{min-width:0}
+.sry-cathead h3,.nr-cathead h3,.shb-cathead h3,.ak-cathead h2{font-size:1.45rem!important;line-height:1.2}
+.lx-sec-h{margin:22px 0 10px}
+.lx-sec-h .lx-sec-t{font-size:1.45rem}
+[data-catbar]{display:grid!important;grid-template-columns:1fr 1fr;gap:8px!important;overflow:visible!important}
+[data-catbar]>button{width:100%;justify-content:center;white-space:normal!important;text-align:center;padding-left:.5rem;padding-right:.5rem}
+}
+/* Tablet: two columns. */
+@media(min-width:641px) and (max-width:1023px){
+.sry-grid,.nr-grid,.shb-grid,.ak-grid,.lx-grid2{grid-template-columns:1fr 1fr!important;gap:16px!important}
+}
+/* Desktop: three columns, bigger section headings. */
+@media(min-width:1024px){
+.sry-grid,.nr-grid,.shb-grid,.ak-grid,.lx-grid2{grid-template-columns:repeat(3,minmax(0,1fr))!important;gap:18px!important}
+.lx-sec-h .lx-sec-t{font-size:1.75rem}
+}
+/* Nothing inside the menu may push the page sideways. */
+.lx-grid2 img,.sry-grid img,.nr-grid img,.shb-grid img,.ak-grid img{max-width:100%;height:auto}
+`;
 import {
   Grid,
   Heart,
@@ -36,13 +69,32 @@ import {
   MapPin,
   Printer,
   QrCode,
+  Home,
+  Bell,
+  Beef,
+  Sandwich,
+  Drumstick,
+  Pizza,
+  Coffee,
+  CupSoda,
+  IceCream2,
+  CakeSlice,
+  Salad,
+  Fish,
+  UtensilsCrossed,
 } from 'lucide-react';
 import { ShopInitialAvatar } from '../components/BrandLogo';
 import { ChefAiAssistant } from '../components/ChefAiAssistant';
+import { ShabrawyMenu } from '../components/ShabrawyMenu';
+import { AkeelMenu } from '../components/AkeelMenu';
+import { resolveShopHeaderImage } from '../utils/categoryHeader';
+import { SarayaMenu } from '../components/SarayaMenu';
+import { NoirMenu } from '../components/NoirMenu';
+import { cleanAutoBranches } from '../utils/branchDetect';
 import { QrCodeImage, downloadQrPng } from '../components/QrToolkit';
 import { StoreLocationPicker } from '../components/StoreLocationPicker';
 import { createOrder } from '../services/firestoreService';
-import { postPublicOrder } from '../utils/orderInbox';
+import { postPublicOrder, confirmOrderWhatsappSent, postPaymentProof } from '../utils/orderInbox';
 import {
   buildGoogleMapsLink,
   ensureGoogleAdsLoaded,
@@ -55,8 +107,14 @@ import {
   getShopAccessState,
   getShopThemeHex,
 } from '../utils/calculations';
-import { sortMenuCategories, sortProductsCulinary } from '../utils/menuSorting';
+import {
+  sortMenuCategories,
+  sortMenuCategoriesSourceOrder,
+  sortProductsCulinary,
+  sortProductsSourceOrder,
+} from '../utils/menuSorting';
 import { resolveDishPhotoClient } from '../utils/dishPhotoResolver';
+import { guardedDishPhoto } from '../utils/dishPhotoGuard';
 import { getProductOptions, type ParsedProductOption } from '../utils/productVariants';
 import { enrichOfferProducts, type OfferItem } from '../utils/offerParser';
 import {
@@ -70,6 +128,7 @@ import {
   SUBSCRIPTION_PRICING,
   SUPPORT_CONTACT,
   getMenuTemplateConfig,
+  MENU_TEMPLATE_CONFIGS,
   type CartItem,
   type Order,
   type Product,
@@ -93,13 +152,21 @@ interface StorefrontPageProps {
   backLabel?: string;
   /** Explore mode: browse the menu only, no ordering and no owner contacts. */
   viewOnly?: boolean;
+  /** Menu analytics: report a menu open and an order-form tap for this shop (public menu page only). */
+  trackAnalytics?: boolean;
 }
 
 const ALL_CATEGORIES_KEY = '__all__';
+/** Cart saved on the device so a reload or a lost connection does not throw it away. */
+const CART_KEY = (shopId: string) => `ghazalo_cart_v1_${shopId}`;
+const CART_MAX_AGE_MS = 12 * 60 * 60 * 1000;
+/** Order message kept on the device while the phone has no connection. */
+const PENDING_WA_KEY = (shopId: string) => `ghazalo_pending_wa_${shopId}`;
+const PENDING_WA_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 
 export const StorefrontPage: React.FC<StorefrontPageProps> = ({
-  shop,
+  shop: shopRaw,
   products,
   isDemo = false,
   hideDemoBanner = false,
@@ -114,15 +181,64 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
   onBack,
   backLabel,
   viewOnly = false,
+  trackAnalytics = false,
 }) => {
+  const shop = React.useMemo(() => ({ ...shopRaw, branches: cleanAutoBranches(shopRaw.branches) }), [shopRaw]);
   const { isEn, toggleLang } = useUiLang();
   const displayShopName = getShopDisplayName(shop, isEn);
   const resolvedBackLabel = backLabel || tx(isEn, 'العودة', 'Back');
-  const VARIANT_ACCENT: Record<string, string> = { midnight: '#D4AF37', fresh: '#E8743B', street: '#E02E10', snow: '#111111' };
-  const themeHex = VARIANT_ACCENT[String(shop.menuTemplate || '')] || getShopThemeHex(shop.themeColor);
+  // Preview any shop in another template with ?tpl=<template id> (nothing is saved).
+  const tplParam =
+    typeof window !== 'undefined' ? String(new URLSearchParams(window.location.search).get('tpl') || '') : '';
+  const knownTpl = tplParam === 'fire' ? 'shabrawy' : tplParam;
+  const effectiveTemplateId =
+    knownTpl && typeof MENU_TEMPLATE_CONFIGS[knownTpl as keyof typeof MENU_TEMPLATE_CONFIGS] !== 'undefined'
+      ? knownTpl
+      : (() => {
+          // The platform default look is the cream/gold "فاخر فاتح" menu; owners who picked another template keep it.
+          const t = String(shop.menuTemplate || '');
+          return t === '' || t === 'classic' ? 'akeel' : t;
+        })();
+  const isShb = effectiveTemplateId === 'shabrawy';
+  const isAkCharcoal = effectiveTemplateId === 'akeelcharcoal';
+  const isAk = effectiveTemplateId === 'akeel' || isAkCharcoal;
+  const isSry = effectiveTemplateId === 'saraya';
+  const isNoir = effectiveTemplateId === 'noir';
+  const isSwift = effectiveTemplateId === 'swift';
+  const [akDark, setAkDark] = useState<boolean>(() => {
+    try {
+      const stored = localStorage.getItem('ghazalo-ak-theme');
+      if (stored === 'dark') return true;
+      if (stored === 'light') return false;
+    } catch {
+      // ignore
+    }
+    // The charcoal template starts dark; the light one starts light.
+    return effectiveTemplateId === 'akeelcharcoal';
+  });
+  const setAkDarkPersist = (v: boolean) => {
+    setAkDark(v);
+    try {
+      localStorage.setItem('ghazalo-ak-theme', v ? 'dark' : 'light');
+    } catch {
+      // ignore
+    }
+  };
+  const VARIANT_ACCENT: Record<string, string> = { shabrawy: '#FA5723', midnight: '#D4AF37', fresh: '#E8743B', street: '#E02E10', snow: '#111111', elegant: '#A9813F' };
+  const themeHex = VARIANT_ACCENT[effectiveTemplateId] || getShopThemeHex(shop.themeColor);
   const [localDarkOverride, setLocalDarkOverride] = useState<boolean | null>(null);
   const effectiveDark =
-    localDarkOverride !== null
+    isSwift
+      ? false
+      : isShb
+      ? true
+      : isNoir
+      ? true
+      : isSry
+      ? false
+      : isAk
+      ? akDark
+      : localDarkOverride !== null
       ? localDarkOverride
       : shop.themeMode === 'dark'
         ? true
@@ -142,7 +258,27 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
   // Drawers & Modals
   const [sideMenuOpen, setSideMenuOpen] = useState(false);
   const [cartOpen, setCartOpen] = useState(false);
+  const [pendingWaUrl, setPendingWaUrl] = useState<string | null>(null);
   const [checkoutOpen, setCheckoutOpen] = useState(false);
+
+  // ===== Menu analytics (what the restaurant owner sees on the dashboard) =====
+  // Only the public menu page turns this on, so previews, demo shops and the owner's own
+  // dashboard view never inflate the numbers. One count per tab session (see menuAnalytics).
+  const analyticsOn =
+    trackAnalytics &&
+    !isDemo &&
+    !viewOnly &&
+    !isFallbackMenu &&
+    !isLoading &&
+    Boolean(shop.id);
+  useEffect(() => {
+    if (!analyticsOn) return;
+    trackMenuEvent(shop.id, 'view');
+  }, [analyticsOn, shop.id]);
+  useEffect(() => {
+    if (!analyticsOn || !checkoutOpen) return;
+    trackMenuEvent(shop.id, 'intent');
+  }, [analyticsOn, checkoutOpen, shop.id]);
   const [ordersPageOpen, setOrdersPageOpen] = useState(false);
   const [aboutModalOpen, setAboutModalOpen] = useState(false);
   const [qrModalOpen, setQrModalOpen] = useState(false);
@@ -160,16 +296,122 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
     initialTableLabel ? 'table' : 'delivery'
   );
   const [paymentMethod, setPaymentMethod] = useState<string>('نقداً');
+  const [payRef, setPayRef] = useState('');
+  const [payFile, setPayFile] = useState<File | null>(null);
+  const isVfc = /فودافون|vodafone/i.test(paymentMethod);
+  const fileToJpegB64 = (f: File): Promise<string> =>
+    new Promise((resolve) => {
+      const url = URL.createObjectURL(f);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const k = Math.min(1, 1100 / Math.max(img.width, img.height));
+          const c = document.createElement('canvas');
+          c.width = Math.round(img.width * k);
+          c.height = Math.round(img.height * k);
+          c.getContext('2d')?.drawImage(img, 0, 0, c.width, c.height);
+          resolve(c.toDataURL('image/jpeg', 0.8).split(',')[1] || '');
+        } catch {
+          resolve('');
+        }
+        URL.revokeObjectURL(url);
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); resolve(''); };
+      img.src = url;
+    });
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [address, setAddress] = useState('');
+  const [deliveryArea, setDeliveryArea] = useState('');
   const [floor, setFloor] = useState('');
   const [apartment, setApartment] = useState('');
   const [tableLabel, setTableLabel] = useState(initialTableLabel);
   const [notes, setNotes] = useState('');
+  const branchStoreKey = `gz-branch-${shop.id}`;
+  const [branchIdx, setBranchIdxRaw] = useState(() => {
+    try {
+      const v = Number(sessionStorage.getItem(`gz-branch-${shop.id}`));
+      return Number.isFinite(v) && v >= 0 ? v : 0;
+    } catch {
+      return 0;
+    }
+  });
+  const [branchChosen, setBranchChosen] = useState(() => {
+    try {
+      return sessionStorage.getItem(`gz-branch-${shop.id}`) !== null;
+    } catch {
+      return false;
+    }
+  });
+  const setBranchIdx = (i: number) => {
+    setBranchIdxRaw(i);
+    setBranchChosen(true);
+    try {
+      sessionStorage.setItem(branchStoreKey, String(i));
+    } catch {
+      // ignore
+    }
+  };
+  const multiBranch = (shop.branches || []).length > 1;
+  const renderBranchBanner = (testId: string) => {
+    if (!multiBranch) return null;
+    const list = shop.branches || [];
+    const b = list[branchIdx];
+    return (
+      <div
+        data-testid={testId}
+        className={`rounded-2xl border p-3 space-y-2 ${
+          branchChosen
+            ? 'border-[#86EFAC] bg-[#DCFCE7] dark:bg-[#173323] dark:border-[#2C3D32]'
+            : 'border-[#FACC15] bg-[#FEF9C3] dark:border-[#8A6B1F] dark:bg-[#2A2210]'
+        }`}
+      >
+        <div className="flex items-center gap-1.5 text-xs font-black text-[#14532D] dark:text-[#BBF7D0] ak-bn-t">
+          <MapPin className="w-4 h-4 shrink-0" />
+          <span>
+            {branchChosen
+              ? tx(isEn, 'طلبك من فرع:', 'Ordering from branch:')
+              : tx(isEn, 'اختار الفرع اللي هتطلب منه الأول', 'Choose the branch you are ordering from')}
+          </span>
+        </div>
+        {branchChosen && b && (
+          <div className="text-sm font-black text-[#14201A] dark:text-[#E8F2EB]">
+            {b.name || `الفرع ${branchIdx + 1}`}
+            {[b.city, b.address].filter(Boolean).length > 0 && (
+              <span className="block text-xs font-bold opacity-75">{[b.city, b.address].filter(Boolean).join(' - ')}</span>
+            )}
+            {b.phone ? (
+              <span className="block text-xs font-bold opacity-75" dir="ltr">
+                {b.phone}
+              </span>
+            ) : null}
+          </div>
+        )}
+        <div className="flex gap-2 overflow-x-auto pb-0.5">
+          {list.map((x, i) => (
+            <button
+              key={i}
+              type="button"
+              onClick={() => setBranchIdx(i)}
+              className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-extrabold border ${
+                branchChosen && branchIdx === i
+                  ? 'bg-[#15803D] text-white border-[#15803D]'
+                  : 'bg-white dark:bg-[#18231C] text-[#15803D] dark:text-[#BBF7D0] border-[#CFE3D5] dark:border-[#2C3D32]'
+              }`}
+            >
+              {x.name || `الفرع ${i + 1}`}
+            </button>
+          ))}
+        </div>
+      </div>
+    );
+  };
   const [submitting, setSubmitting] = useState(false);
   const [checkoutError, setCheckoutError] = useState('');
+  const [missingFields, setMissingFields] = useState<string[]>([]);
   const [placedOrder, setPlacedOrder] = useState<Order | null>(null);
+  // True when the automatic jump to WhatsApp did not leave the page (blocked or unsupported browser).
+  const [waFallback, setWaFallback] = useState(false);
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
 
   // Product Detail Page / Modal state
@@ -188,21 +430,22 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
   });
 
   const templateConfig = useMemo(
-    () => getMenuTemplateConfig(shop.menuTemplate),
-    [shop.menuTemplate]
+    () => getMenuTemplateConfig(effectiveTemplateId),
+    [effectiveTemplateId]
   );
   const templateId = templateConfig.layoutBase;
   const templateStyles = templateConfig.styles;
   const showDishLogo = Boolean(shop.logoUrl && shop.showLogoOnItems);
 
-  const activeProducts = useMemo(
-    () =>
-      sortProductsCulinary(enrichOfferProducts(products.filter((p) => p.available !== false))).map((p) => ({
-        ...p,
-        imageUrl: p.imageUrl || resolveDishPhotoClient(p.name, p.category),
-      })),
-    [products]
-  );
+  const keepSourceOrder = shop.menuOrderMode !== 'culinary';
+  const activeProducts = useMemo(() => {
+    const base = enrichOfferProducts(products.filter((p) => p.available !== false));
+    const ordered = keepSourceOrder ? sortProductsSourceOrder(base) : sortProductsCulinary(base);
+    return ordered.map((p) => ({
+      ...p,
+      imageUrl: p.noAutoPhoto ? '' : guardedDishPhoto(p.name, p.category, p.imageUrl),
+    }));
+  }, [products, keepSourceOrder]);
 
   const offerProducts = useMemo(
     () => activeProducts.filter((p) => Boolean(p.isOffer)),
@@ -211,8 +454,12 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
 
   const categories = useMemo(() => {
     const unique = Array.from(new Set(activeProducts.map((p) => p.category).filter(Boolean)));
-    return [ALL_CATEGORIES_KEY, ...sortMenuCategories(unique)];
-  }, [activeProducts]);
+    const ordered = keepSourceOrder
+      ? sortMenuCategoriesSourceOrder(unique, activeProducts)
+      : sortMenuCategories(unique);
+    return [ALL_CATEGORIES_KEY, ...ordered];
+  }, [activeProducts, keepSourceOrder]);
+  const heroHeaderImage = resolveShopHeaderImage(shop, categories);
 
   const filteredProducts = useMemo(() => {
     return activeProducts.filter((p) => {
@@ -226,6 +473,74 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
       return matchCat && matchQuery;
     });
   }, [activeProducts, selectedCategory, searchQuery]);
+
+  // Luxe preview: one big bold heading per section, items two per row.
+  const luxeGrouped = luxePreviewFlag();
+
+  // Preview-only: keep the cart on the device so it survives a reload or a dropped connection.
+  const cartRestoredRef = useRef(false);
+  useEffect(() => {
+    if (!luxeGrouped || cartRestoredRef.current) return;
+    if (!shop.id || products.length === 0) return;
+    cartRestoredRef.current = true;
+    try {
+      const raw = localStorage.getItem(CART_KEY(shop.id));
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as {
+        at?: number;
+        lines?: Array<{ key: string; productId: string; quantity: number; unitPrice: number; note?: string }>;
+      };
+      if (!parsed || !parsed.at || !Array.isArray(parsed.lines)) return;
+      if (Date.now() - parsed.at > CART_MAX_AGE_MS) return;
+      const next: Record<string, CartItem> = {};
+      parsed.lines.forEach((line) => {
+        const product = products.find((item) => item.id === line.productId);
+        if (!product || !(Number(line.unitPrice) > 0)) return;
+        const optionPrices = getProductOptions(product).map((option) => Number(option.price));
+        const samePrice = Number(line.unitPrice) === Number(product.price) || optionPrices.indexOf(Number(line.unitPrice)) >= 0;
+        if (!samePrice) return;
+        const quantity = Math.max(1, Math.min(99, Math.floor(Number(line.quantity) || 1)));
+        next[line.key] = {
+          product,
+          unitPrice: Number(line.unitPrice),
+          quantity,
+          ...(line.note ? { note: line.note } : {}),
+        };
+      });
+      if (Object.keys(next).length > 0) setCart(next);
+    } catch {
+      // a broken saved cart must never block the menu
+    }
+  }, [luxeGrouped, products, shop.id]);
+
+  useEffect(() => {
+    if (!luxeGrouped || !cartRestoredRef.current) return;
+    try {
+      const lines = Object.entries(cart).map(([key, item]) => ({
+        key,
+        productId: item.product.id,
+        quantity: item.quantity,
+        unitPrice: item.unitPrice,
+        ...(item.note ? { note: item.note } : {}),
+      }));
+      localStorage.setItem(CART_KEY(shop.id), JSON.stringify({ at: Date.now(), lines }));
+    } catch {
+      // storage full: the cart still works for this visit
+    }
+  }, [cart, luxeGrouped, shop.id]);
+  const menuGroups = useMemo(() => {
+    const map = new Map<string, Product[]>();
+    filteredProducts.forEach((p) => {
+      const k = p.category || 'أصناف متنوعة';
+      if (!map.has(k)) map.set(k, []);
+      map.get(k)!.push(p);
+    });
+    const order = categories.filter((c) => c !== ALL_CATEGORIES_KEY);
+    const out: { cat: string; items: Product[] }[] = [];
+    order.forEach((c) => { if (map.has(c)) out.push({ cat: c, items: map.get(c)! }); });
+    map.forEach((v, k) => { if (!order.includes(k)) out.push({ cat: k, items: v }); });
+    return out.length ? out : [{ cat: '', items: filteredProducts }];
+  }, [filteredProducts, categories, luxeGrouped]);
 
   const getDiscountPct = (p: Product) => {
     if (!p.originalPrice || p.originalPrice <= p.price) return 0;
@@ -247,11 +562,20 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
     [cartItems]
   );
 
+  const areaList = useMemo(
+    () => (Array.isArray(shop.deliveryAreas) ? shop.deliveryAreas.filter((a) => a && a.name) : []),
+    [shop.deliveryAreas]
+  );
+  const requiresAreaChoice = areaList.length > 0;
+  const areaMode = requiresAreaChoice || Boolean(shop.deliveryByArea);
+  const pickedArea = areaList.find((a) => a.name === deliveryArea);
+  const effectiveDeliveryFee = areaMode ? (pickedArea ? Number(pickedArea.fee) || 0 : 0) : shop.deliveryFee;
+
   const totals = useMemo(
     () =>
       calculateOrderTotals(cartSubtotal, {
         orderType,
-        deliveryFee: shop.deliveryFee,
+        deliveryFee: effectiveDeliveryFee,
         freeDelivery: shop.freeDelivery,
         freeDeliveryMinOrder: shop.freeDeliveryMinOrder,
         enableServiceFee: shop.enableServiceFee,
@@ -265,7 +589,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
     [
       cartSubtotal,
       orderType,
-      shop.deliveryFee,
+      effectiveDeliveryFee,
       shop.freeDelivery,
       shop.freeDeliveryMinOrder,
       shop.enableServiceFee,
@@ -277,6 +601,12 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
       forceZeroFeesGlobally,
     ]
   );
+
+  const plusDelivery =
+    orderType === 'delivery' &&
+    !requiresAreaChoice &&
+    !totals.freeDeliveryApplied &&
+    !(Number(totals.deliveryFee) > 0);
 
   const hasAnyExtraFeeEnabled = useMemo(() => {
     if (forceZeroFeesGlobally) return false;
@@ -344,6 +674,9 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
       }
       return formatMoney(minP, shop.country, undefined, isEn);
     }
+    if (priced.length === 1) return formatMoney(priced[0], shop.country, undefined, isEn);
+    // Never show "0" to a customer: an unpriced item says so instead.
+    if (!(Number(product.price) > 0)) return tx(isEn, 'السعر عند الطلب', 'Price on request');
     return formatMoney(product.price, shop.country, undefined, isEn);
   };
 
@@ -381,6 +714,8 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
       openProductDetail(product);
       return;
     }
+    // Unpriced item: never put a 0-priced line in the cart.
+    if (!(Number(product.price) > 0)) return;
     setCart((prev) => {
       const existing = prev[product.id];
       return {
@@ -412,6 +747,25 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
       };
     });
     setDetailProduct(null);
+  };
+
+  const addOptionToCart = (product: Product, option: ParsedProductOption | null, qty: number) => {
+    if (viewOnly) return;
+    const cartKey = option ? `${product.id}__${option.label}` : product.id;
+    const unitPrice = option ? option.price : product.price;
+    if (!(Number(unitPrice) > 0)) return;
+    setCart((prev) => {
+      const existing = prev[cartKey];
+      return {
+        ...prev,
+        [cartKey]: {
+          product,
+          unitPrice,
+          quantity: existing ? existing.quantity + qty : qty,
+          ...(option ? { note: option.label } : {}),
+        },
+      };
+    });
   };
 
   const incrementCartKey = (cartKey: string) => {
@@ -453,6 +807,28 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
   const fbUrl = sanitizeExternalUrl(shop.facebookUrl);
   const igUrl = sanitizeExternalUrl(shop.instagramUrl);
   const ttUrl = sanitizeExternalUrl(shop.tiktokUrl);
+  // Never claim a delivery price or time the owner did not set.
+  const deliveryFeeValue = Number(shop.deliveryFee || 0);
+  const hasDeliveryAreas = (shop.deliveryAreas || []).length > 0 || Boolean(shop.deliveryByArea);
+  const deliverySummary = hasDeliveryAreas
+    ? tx(isEn, 'التوصيل على حسب المنطقة', 'Delivery by area')
+    : shop.freeDelivery
+    ? tx(isEn, 'توصيل مجاني', 'Free Delivery')
+    : deliveryFeeValue > 0
+    ? `${tx(isEn, 'التوصيل', 'Delivery')} ${formatMoney(deliveryFeeValue, shop.country, 0, isEn)}`
+    : '';
+  const deliveryChipLabel = hasDeliveryAreas
+    ? tx(isEn, 'سعر التوصيل على حسب المنطقة', 'Delivery fee depends on area')
+    : shop.freeDelivery
+    ? tx(isEn, 'سعر التوصيل: مجاني', 'Delivery: Free')
+    : deliveryFeeValue > 0
+    ? `${tx(isEn, 'سعر التوصيل:', 'Delivery Fee:')} ${formatMoney(deliveryFeeValue, shop.country, 0, isEn)}`
+    : '';
+  // The app used to write '30-45 دقيقة' into every shop on save; that was never the
+  // owner's claim, so it is treated as "not set" until the owner enters a real time.
+  const rawDeliveryTime = (shop.deliveryTime || '').trim();
+  const LEGACY_DEFAULT_DELIVERY_TIME = ['30-45 دقيقة', '30-45 mins'];
+  const deliveryTimeLabel = LEGACY_DEFAULT_DELIVERY_TIME.includes(rawDeliveryTime) ? '' : rawDeliveryTime;
   const mapsUrl = buildGoogleMapsLink({
     googleMapsUrl: shop.googleMapsUrl,
     latitude: shop.latitude,
@@ -472,30 +848,216 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
     setTimeout(() => setShareToast(''), 3000);
   };
 
+  const waUrlFor = (o: Order) =>
+    buildWhatsAppOrderUrl({
+      whatsappPhone: shop.whatsapp || '',
+      shopName: displayShopName,
+      orderNumber: o.orderNumber,
+      orderType: o.orderType,
+      customerName: o.customerName,
+      customerPhone: o.customerPhone,
+      address: o.address,
+      deliveryArea: o.deliveryArea,
+      floor: o.floor,
+      apartment: o.apartment,
+      tableLabel: o.tableLabel,
+      notes: o.notes,
+      paymentMethod: o.paymentMethod,
+      paymentRef: o.paymentRef,
+      itemsSummary: o.itemSummary || [],
+      subtotal: o.subtotal,
+      deliveryFee: o.deliveryFee,
+      serviceFee: o.serviceFee,
+      vat: o.vat,
+      packagingFee: o.packagingFee,
+      total: o.total,
+      isEn,
+    });
+
+  // Leaves the page for WhatsApp inside the customer's tap. Which route depends on the browser:
+  // - Facebook/Instagram/TikTok/Messenger in-app browsers: plain https link (custom schemes are blocked there).
+  // - Android Chrome/Samsung: app intent with an https fallback built in.
+  // - Other Android browsers (DuckDuckGo, Firefox, Opera, Via...): the whatsapp:// scheme directly (intent:// is
+  //   not supported by many of them).
+  // - iPhone / desktop: https link. The manual WhatsApp buttons are always on screen as the last resort.
+  const goToWhatsApp = (waUrl: string) => {
+    setWaFallback(true);
+    const ua = navigator.userAgent || '';
+    const inApp = /FBAN|FBAV|FB_IAB|Instagram|Messenger|TikTok|musical_ly|Snapchat|Line\/|MicroMessenger/i.test(ua);
+    const android = /Android/i.test(ua);
+    let target = waUrl;
+    try {
+      if (android && !inApp) {
+        const u = new URL(waUrl);
+        const phone = u.pathname.replace(/\D/g, '');
+        const text = encodeURIComponent(u.searchParams.get('text') || '');
+        const chromeLike = /Chrome\//.test(ua) && !/DuckDuckGo|OPR\/|Opera|Firefox|Dolphin|UCBrowser|Brave|Vivaldi|Via\//i.test(ua);
+        target = chromeLike
+          ? `intent://send?phone=${phone}&text=${text}#Intent;scheme=whatsapp;package=com.whatsapp;S.browser_fallback_url=${encodeURIComponent(waUrl)};end`
+          : `whatsapp://send?phone=${phone}&text=${text}`;
+      }
+    } catch {
+      target = waUrl;
+    }
+    window.location.href = target;
+  };
+
+  // Required customer data. Returns the missing/invalid fields in form order.
+  const validateCheckout = (): string[] => {
+    const bad: string[] = [];
+    if (!customerName.trim()) bad.push('name');
+    const digits = customerPhone.replace(/[\s\-()]/g, '');
+    const egypt = !shop.country || /مصر|egypt/i.test(String(shop.country));
+    const phoneOk = egypt ? /^(\+?20|0020|0)?1[0125]\d{8}$/.test(digits) : digits.replace(/\D/g, '').length >= 7;
+    if (!phoneOk) bad.push('phone');
+    if (orderType === 'delivery' && requiresAreaChoice && !pickedArea) bad.push('area');
+    if (orderType === 'delivery' && !address.trim()) bad.push('address');
+    return bad;
+  };
+  const reportMissing = (bad: string[]) => {
+    const label: Record<string, string> = {
+      name: tx(isEn, 'الاسم', 'name'),
+      phone: tx(isEn, 'رقم الموبايل (رقم مصري صحيح مثل 01012345678)', 'a valid phone number'),
+      area: tx(isEn, 'منطقة التوصيل', 'delivery area'),
+      address: tx(isEn, 'العنوان', 'address'),
+    };
+    setMissingFields(bad);
+    setCheckoutError(
+      tx(isEn, 'لازم تكمل البيانات دي قبل ما تأكد الطلب: ', 'Please complete before placing the order: ') + bad.map((b) => label[b]).join(isEn ? ', ' : '، ')
+    );
+    window.setTimeout(() => {
+      const el = document.querySelector<HTMLElement>(`[data-f="${bad[0]}"]`);
+      el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      el?.focus?.();
+    }, 50);
+  };
+
+  // Preview-only offline path: with no connection the platform order cannot be created, so keep the
+  // exact WhatsApp message on the device and let the customer send it once the network is back.
+  const buildCartWaUrl = () =>
+    buildWhatsAppOrderUrl({
+      whatsappPhone: shop.whatsapp || '',
+      shopName: displayShopName,
+      orderType,
+      customerName,
+      customerPhone,
+      address:
+        orderType === 'pickup'
+          ? tx(isEn, 'استلام من الفرع', 'Branch Pickup')
+          : orderType === 'delivery' && pickedArea
+            ? `${pickedArea.name} - ${address}`
+            : address,
+      deliveryArea: orderType === 'delivery' && pickedArea ? pickedArea.name : '',
+      floor,
+      apartment,
+      tableLabel,
+      notes,
+      paymentMethod,
+      itemsSummary: cartItems.map(
+        (c) => `${c.product.name}${c.note ? ` (${c.note})` : ''} × ${c.quantity} (${c.unitPrice * c.quantity})`
+      ),
+      subtotal: totals.subtotal,
+      deliveryFee: totals.deliveryFee,
+      freeDeliveryApplied: totals.freeDeliveryApplied,
+      serviceFee: totals.serviceFee,
+      vat: totals.vat,
+      packagingFee: totals.packagingFee,
+      total: totals.total,
+      isEn,
+    });
+
+  const savePendingWaOrder = () => {
+    const url = buildCartWaUrl();
+    try {
+      localStorage.setItem(PENDING_WA_KEY(shop.id), JSON.stringify({ at: Date.now(), url }));
+    } catch {
+      // storage full: still show the button for this visit
+    }
+    setPendingWaUrl(url);
+    setCheckoutOpen(false);
+    setCheckoutError('');
+  };
+
+  const sendPendingWaOrder = () => {
+    if (!pendingWaUrl) return;
+    try {
+      window.open(pendingWaUrl, '_blank', 'noopener');
+    } catch {
+      // popup blocked: the link is still in the banner
+    }
+    try {
+      localStorage.removeItem(PENDING_WA_KEY(shop.id));
+    } catch {
+      // ignore
+    }
+    setPendingWaUrl(null);
+  };
+
+  useEffect(() => {
+    if (!luxeGrouped) return;
+    const load = () => {
+      try {
+        const raw = localStorage.getItem(PENDING_WA_KEY(shop.id));
+        if (!raw) return;
+        const parsed = JSON.parse(raw) as { at?: number; url?: string };
+        if (!parsed || !parsed.url || !parsed.at) return;
+        if (Date.now() - parsed.at > PENDING_WA_MAX_AGE_MS) return;
+        setPendingWaUrl(parsed.url);
+      } catch {
+        // ignore a broken saved order
+      }
+    };
+    load();
+    window.addEventListener('online', load);
+    return () => window.removeEventListener('online', load);
+  }, [luxeGrouped, shop.id]);
+
   const handleConfirmOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     setCheckoutError('');
+
+    if (multiBranch && !branchChosen) {
+      setCheckoutError(tx(isEn, 'اختار الفرع اللي هتطلب منه الأول', 'Choose the branch you are ordering from first'));
+      return;
+    }
 
     if (!isDemo && !getShopAccessState(shop).isActive) {
       setCheckoutError(
         tx(
           isEn,
-          'انتهت الفترة المجانية، لتفعيل المنيو تواصل مع إدارة غزالو',
-          'Free trial ended — contact Ghazalo team to activate this menu.'
+          'المنيو محتاج تفعيل، تواصل مع إدارة غزالو لتفعيله',
+          'This menu needs activating — contact the Ghazalo team to activate it.'
         )
       );
       return;
     }
 
-    if (!customerName.trim() || !customerPhone.trim()) {
-      setCheckoutError(tx(isEn, 'يرجى إدخال الاسم ورقم الهاتف.', 'Please enter your name and phone number.'));
+    const missing = validateCheckout();
+    if (missing.length) {
+      reportMissing(missing);
       return;
     }
-    if (orderType === 'delivery' && !address.trim()) {
-      setCheckoutError(tx(isEn, 'يرجى إدخال عنوان التوصيل.', 'Please enter your delivery address.'));
+    setMissingFields([]);
+
+    if (luxeGrouped && typeof navigator !== 'undefined' && navigator.onLine === false) {
+      savePendingWaOrder();
+      setShareToast(
+        tx(
+          isEn,
+          'مفيش نت دلوقتي — طلبك اتحفظ على الموبايل، وهيتبعت على واتساب أول ما النت يرجع',
+          'No connection — your order is saved on this device and can be sent on WhatsApp once you are back online'
+        )
+      );
       return;
     }
 
+    if (!isDemo && isVfc && !payRef.trim() && !payFile) {
+      setCheckoutError(tx(isEn, 'حوّل المبلغ على رقم فودافون كاش، وبعدين ارفع صورة التحويل أو اكتب رقم العملية.', 'Transfer the amount to the Vodafone Cash number, then attach the transfer screenshot or type the reference.'));
+      return;
+    }
+    // After the order is saved we send this same tab straight to WhatsApp (works on Android/iOS;
+    // window.open after async work gets blocked). The order is marked confirmed right before that.
+    const wantWa = !isDemo && Boolean(shop.whatsapp);
     setSubmitting(true);
     try {
       const itemSummary = cartItems.map(
@@ -503,25 +1065,48 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
           `${c.product.name}${c.note ? ` (${c.note})` : ''} × ${c.quantity} (${c.unitPrice * c.quantity})`
       );
 
+      // If WhatsApp opened from the tap the order is confirmed right now; if the browser blocked it, it waits for the button.
+      const awaitWa = wantWa;
+      const awaitPay = !isDemo && isVfc;
       const basePayload = {
         shopId: shop.id,
         shopOwnerId: shop.ownerId,
         source: 'menu' as const,
         orderType,
-        status: 'new' as const,
+        status: (awaitPay ? 'awaiting_payment' : awaitWa ? 'awaiting_whatsapp' : 'new') as 'awaiting_payment' | 'awaiting_whatsapp' | 'new',
         paymentMethod,
+        paymentRef: isVfc ? payRef.trim() : '',
         customerName: customerName.trim(),
         customerPhone: customerPhone.trim(),
-        address: orderType === 'pickup' ? 'الاستلام من: الفرع الرئيسي' : address.trim(),
+        address:
+          orderType === 'pickup'
+            ? `الاستلام من: ${
+                (shop.branches || []).length > 1
+                  ? (shop.branches || [])[branchIdx]?.name || 'الفرع الرئيسي'
+                  : 'الفرع الرئيسي'
+              }`
+            : orderType === 'delivery' && pickedArea
+              ? `${pickedArea.name} - ${address.trim()}`
+              : address.trim(),
+        deliveryArea: orderType === 'delivery' && pickedArea ? pickedArea.name : '',
         floor: floor.trim(),
         apartment: apartment.trim(),
         tableLabel: orderType === 'table' ? tableLabel.trim() : '',
-        notes: notes.trim(),
+        notes: [
+          (shop.branches || []).length > 1
+            ? `الفرع: ${(shop.branches || [])[branchIdx]?.name || ''}${(shop.branches || [])[branchIdx]?.address ? ' - ' + (shop.branches || [])[branchIdx]?.address : ''}`
+            : '',
+          notes.trim(),
+        ]
+          .filter(Boolean)
+          .join(' | '),
         itemsCount: totalItemsCount,
         itemSummary,
+        items: cartItems.map((c) => ({ productId: c.product.id, name: c.product.name, qty: c.quantity })),
         subtotal: totals.subtotal,
         discount: 0,
         deliveryFee: totals.deliveryFee,
+      freeDeliveryApplied: totals.freeDeliveryApplied,
         packagingFee: totals.packagingFee,
         serviceFee: totals.serviceFee,
         vat: totals.vat,
@@ -538,8 +1123,22 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
       });
 
       let created: Order;
+      let syncWa = false;
       if (isDemo) {
         created = makeLocalOrder();
+      } else if (awaitWa && !awaitPay) {
+        // Save in the background (survives leaving the page) and jump to WhatsApp inside this same tap.
+        created = { ...makeLocalOrder(), status: 'new' };
+        void postPublicOrder(shop.id, created, true);
+        syncWa = true;
+        goToWhatsApp(waUrlFor(created));
+      } else if (awaitWa || awaitPay) {
+        // Waits for the customer's WhatsApp message: only the server inbox holds it until then.
+        created = makeLocalOrder();
+        const okPost = await postPublicOrder(shop.id, created);
+        if (!okPost) {
+          throw new Error(tx(isEn, 'تعذر إرسال الطلب، تأكد من الإنترنت وحاول مرة أخرى.', 'Could not send the order. Check your connection and try again.'));
+        }
       } else if (!shop.id.startsWith('shop-')) {
         created = makeLocalOrder();
         // Send it to the restaurant's inbox so it shows up on their dashboard within seconds.
@@ -554,6 +1153,11 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
         void postPublicOrder(shop.id, created);
       }
 
+      if (awaitPay && (payFile || payRef.trim())) {
+        const b64 = payFile ? await fileToJpegB64(payFile) : '';
+        const up = await postPaymentProof(shop.id, created.id, payRef.trim(), b64);
+        if (up.proof) created = { ...created, paymentProofUrl: up.proof };
+      }
       onOrderPlaced?.(created);
       trackAdsConversion('purchase', {
         adsId: shop.googleAdsId,
@@ -572,8 +1176,34 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
       }
 
       setCart({});
+      try {
+        localStorage.removeItem(CART_KEY(shop.id));
+      } catch {
+        // ignore storage errors
+      }
+      setPayRef('');
+      setPayFile(null);
       setPlacedOrder(created);
       setCheckoutOpen(false);
+      if (wantWa && !syncWa) {
+        const waUrl = waUrlFor(created);
+        if (created.status === 'awaiting_whatsapp') {
+          // Mark it confirmed just before leaving; wait briefly so the request is sent.
+          const oid = created.id;
+          await Promise.race([
+            confirmOrderWhatsappSent(shop.id, oid).catch(() => undefined),
+            new Promise((r) => setTimeout(r, 1500)),
+          ]);
+          const mark = (o: Order): Order => (o.id === oid ? { ...o, status: 'new' } : o);
+          setPlacedOrder((o) => (o ? mark(o) : o));
+          setCustomerOrders((prev) => {
+            const next = prev.map(mark);
+            try { localStorage.setItem(`sofrtek_customer_orders_${shop.id}`, JSON.stringify(next)); } catch { /* ignore */ }
+            return next;
+          });
+        }
+        goToWhatsApp(waUrl);
+      }
     } catch (err: unknown) {
       setCheckoutError(
         err instanceof Error ? err.message : tx(isEn, 'تعذر إرسال الطلب.', 'Could not place order.')
@@ -583,10 +1213,71 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
     }
   };
 
+  // ---- Swift (light app) template: search sheet, category chips, saved favourites, bottom bar ----
+  const [swiftSearchOpen, setSwiftSearchOpen] = useState(false);
+  const [swiftActiveCat, setSwiftActiveCat] = useState('');
+  const [swiftFavs, setSwiftFavs] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = localStorage.getItem(`ghazalo_fav_v1_${shop.id}`);
+      return raw ? (JSON.parse(raw) as Record<string, boolean>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const toggleSwiftFav = (productId: string) => {
+    setSwiftFavs((prev) => {
+      const next = { ...prev, [productId]: !prev[productId] };
+      try {
+        localStorage.setItem(`ghazalo_fav_v1_${shop.id}`, JSON.stringify(next));
+      } catch {
+        // storage full: the heart still works for this visit
+      }
+      return next;
+    });
+  };
+  const swiftScrollTo = (elementId: string) => {
+    const el = document.getElementById(elementId);
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+  const swiftChipsRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = swiftChipsRef.current;
+    if (el) el.scrollLeft = 0;
+  }, [isSwift, categories.length]);
+  const swiftArea = [shop.city, shop.address].filter(Boolean).join(' · ');
+  const swiftHeroLine =
+    [deliverySummary, deliveryTimeLabel].filter(Boolean).join(' · ') ||
+    tx(isEn, 'اطلب دلوقتي', 'Order now');
+  const swiftHeroPhoto = activeProducts.find((p) => p.imageUrl)?.imageUrl || '';
+  // The uploaded shop logo wins in the header; the first dish photo is only a fallback.
+  const swiftHeroLogo = (shop.logoUrl || '').trim();
+  const swiftWaNumber = toWhatsAppNumber(shop.whatsapp || '');
+  const swiftWaUrl = swiftWaNumber
+    ? `https://wa.me/${swiftWaNumber}?text=${encodeURIComponent(
+        tx(isEn, `مرحبًا، عايز أطلب من ${displayShopName}`, `Hello, I want to order from ${displayShopName}`)
+      )}`
+    : '';
+  const swiftCatIcon = (catName: string) => {
+    const n = String(catName || '').toLowerCase();
+    if (/برجر|برج|burger/.test(n)) return <Beef className="w-5 h-5" />;
+    if (/فراخ|دجاج|chicken|شاورما|shawarma/.test(n)) return <Drumstick className="w-5 h-5" />;
+    if (/بيتزا|pizza/.test(n)) return <Pizza className="w-5 h-5" />;
+    if (/ساندويتش|سندوتش|sandwich|توست|بانيه/.test(n)) return <Sandwich className="w-5 h-5" />;
+    if (/مشروب|عصير|drink|juice|كولا|بيبسي/.test(n)) return <CupSoda className="w-5 h-5" />;
+    if (/قهوة|كافيه|coffee|شاي/.test(n)) return <Coffee className="w-5 h-5" />;
+    if (/حلو|حلويات|dessert|كيك|cake|ايس|آيس/.test(n)) return <CakeSlice className="w-5 h-5" />;
+    if (/سلط|salad/.test(n)) return <Salad className="w-5 h-5" />;
+    if (/سمك|بحري|fish|جمبري|سي فود/.test(n)) return <Fish className="w-5 h-5" />;
+    if (/شورب|سوب|soup/.test(n)) return <UtensilsCrossed className="w-5 h-5" />;
+    return <Utensils className="w-5 h-5" />;
+  };
+
   const shopAccess = useMemo(() => getShopAccessState(shop), [shop]);
 
   const maxWidthClass =
-    templateId === 'modern' || templateId === 'compact' || templateId === 'royal'
+    templateId === 'swift'
+      ? 'max-w-[560px] mx-auto px-4'
+      : templateId === 'modern' || templateId === 'compact' || templateId === 'royal'
       ? 'max-w-5xl mx-auto px-4'
       : templateId === 'minimal'
         ? 'max-w-2xl mx-auto px-4'
@@ -666,11 +1357,17 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
               {displayShopName}
             </div>
             <h1 className="text-xl sm:text-2xl font-black leading-snug">
-              {tx(
-                isEn,
-                'انتهت الفترة المجانية، لتفعيل المنيو تواصل مع إدارة غزالو',
-                'Free trial ended — contact Ghazalo team to activate your menu'
-              )}
+              {shopAccess.reason === 'suspended'
+                ? tx(
+                    isEn,
+                    'المتجر متوقف حالياً، والطلب مقفول مؤقتاً',
+                    'This store is currently closed and not taking orders'
+                  )
+                : tx(
+                    isEn,
+                    'المنيو محتاج تفعيل، تواصل مع إدارة غزالو لتفعيله',
+                    'This menu needs activating — contact the Ghazalo team to activate it'
+                  )}
             </h1>
             <p className="text-xs font-bold text-[#4B5B52] dark:text-[#A3B5AA]">
               {tx(
@@ -681,6 +1378,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
             </p>
           </div>
 
+          {shopAccess.reason !== 'suspended' && (
           <div className={`grid grid-cols-1 sm:grid-cols-2 gap-3 ${isEn ? 'text-left' : 'text-right'}`}>
             <button
               type="button"
@@ -754,8 +1452,10 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
               </div>
             </button>
           </div>
+          )}
 
           <div className="space-y-2.5 pt-1">
+            {shopAccess.reason !== 'suspended' && (
             <a
               href={`https://wa.me/${SUPPORT_CONTACT.WHATSAPP_NUMBER}?text=${waText}`}
               target="_blank"
@@ -767,6 +1467,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                 {tx(isEn, 'تواصل واتساب للتفعيل:', 'Activate via WhatsApp:')} {SUPPORT_CONTACT.PHONE_DISPLAY}
               </span>
             </a>
+            )}
 
             <a
               href={`mailto:${SUPPORT_CONTACT.EMAIL}?subject=${mailSubject}`}
@@ -843,13 +1544,19 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                       {tx(isEn, `طلب #${ord.orderNumber}`, `Order #${ord.orderNumber}`)}
                     </span>
                     <span className="px-3 py-1 rounded-full bg-[#DCFCE7] dark:bg-[#173323] text-[#14532D] dark:text-[#BBF7D0] text-xs font-extrabold">
-                      {ord.status === 'new'
+                      {ord.status === 'awaiting_payment'
+                        ? tx(isEn, 'في انتظار الدفع', 'Awaiting payment')
+                        : ord.status === 'awaiting_whatsapp'
+                        ? tx(isEn, 'في انتظار واتساب', 'Awaiting WhatsApp')
+                        : ord.status === 'new'
                         ? tx(isEn, 'جديد', 'New')
                         : ord.status === 'preparing'
                           ? tx(isEn, 'قيد التحضير', 'Preparing')
                           : ord.status === 'ready'
                             ? tx(isEn, 'جاهز', 'Ready')
-                            : tx(isEn, 'مكتمل', 'Completed')}
+                            : ord.status === 'cancelled'
+                              ? tx(isEn, 'ملغي', 'Cancelled')
+                              : tx(isEn, 'مكتمل', 'Completed')}
                     </span>
                   </div>
                   <div className="text-xs font-semibold text-[#4B5B52] dark:text-[#A3B5AA]">
@@ -873,8 +1580,10 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
   return (
     <div
       dir={isEn ? 'ltr' : 'rtl'}
-      className={`${effectiveDark ? 'dark ' : ''}${viewOnly ? 'gz-viewonly ' : ''}${templateConfig.id !== templateConfig.layoutBase ? `gz-t-${templateConfig.id} ` : ''}min-h-screen pb-28 transition-colors ${
-        templateId === 'royal'
+      className={`${effectiveDark ? 'dark ' : ''}${viewOnly ? 'gz-viewonly ' : ''}${templateConfig.id !== templateConfig.layoutBase ? `gz-t-${templateConfig.id} ` : ''}min-h-screen ${isAk ? 'pb-0' : 'pb-28'} transition-colors ${
+        templateId === 'swift'
+          ? 'bg-[#FAF7F1] text-[#1F1B14]'
+          : templateId === 'royal'
           ? 'bg-[#F7F4ED] dark:bg-[#0E1526] text-[#20263A] dark:text-[#F5F1E8]'
           : templateId === 'minimal'
             ? 'bg-[#FFFFFF] dark:bg-[#0B120E] text-[#14201A] dark:text-[#E8F2EB]'
@@ -882,6 +1591,24 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
       }`}
     >
       <div className="no-print">
+      {luxeGrouped && <style>{LUXE_MENU_CSS}</style>}
+      {luxeGrouped && pendingWaUrl && (
+        <div
+          dir="rtl"
+          className="fixed top-0 inset-x-0 z-[55] bg-[#FACC15] text-[#14201A] px-3 py-2 flex items-center justify-between gap-2 shadow-md"
+        >
+          <span className="text-[11px] font-extrabold leading-tight">
+            {tx(isEn, 'طلبك محفوظ على الموبايل — ابعت على واتساب لما النت يرجع', 'Your order is saved on this device — send it on WhatsApp when you are back online')}
+          </span>
+          <button
+            type="button"
+            onClick={sendPendingWaOrder}
+            className="shrink-0 rounded-full bg-[#14201A] text-white text-[11px] font-extrabold px-3 py-1.5"
+          >
+            {tx(isEn, 'ابعت على واتساب', 'Send on WhatsApp')}
+          </button>
+        </div>
+      )}
       {viewOnly && (
         <div className="px-4 py-2 text-center text-xs font-extrabold bg-[#14201A] text-white">
           {tx(isEn, 'وضع الاستعراض فقط: شكل المطعم والمنيو بدون طلبات', 'Preview mode: browse this menu only, ordering is off')}
@@ -959,6 +1686,124 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
         </div>
       )}
 
+      {isShb && (
+        <ShabrawyMenu
+          shop={shop}
+          displayName={displayShopName}
+          isEn={isEn}
+          toggleLang={toggleLang}
+          categories={categories}
+          allKey={ALL_CATEGORIES_KEY}
+          selectedCategory={selectedCategory}
+          setSelectedCategory={setSelectedCategory}
+          searchQuery={searchQuery}
+          setSearchQuery={setSearchQuery}
+          offerProducts={offerProducts}
+          filteredProducts={filteredProducts}
+          totalItemsCount={totalItemsCount}
+          cartSubtotal={cartSubtotal}
+          viewOnly={viewOnly}
+          onBack={onBack}
+          backLabel={resolvedBackLabel}
+          addToCart={addToCart}
+          openProductDetail={openProductDetail}
+          getProductCartCount={getProductCartCount}
+          openCart={() => setCartOpen(true)}
+          openSideMenu={() => setSideMenuOpen(true)}
+          currency={tx(isEn, 'ج.م', 'EGP')}
+        />
+      )}
+      {isSry && (
+        <SarayaMenu
+          shop={shop}
+          displayName={displayShopName}
+          isEn={isEn}
+          toggleLang={toggleLang}
+          categories={categories}
+          allKey={ALL_CATEGORIES_KEY}
+          selectedCategory={selectedCategory}
+          setSelectedCategory={setSelectedCategory}
+          searchQuery={searchQuery}
+          setSearchQuery={setSearchQuery}
+          offerProducts={offerProducts}
+          filteredProducts={filteredProducts}
+          totalItemsCount={totalItemsCount}
+          cartSubtotal={cartSubtotal}
+          viewOnly={viewOnly}
+          onBack={onBack}
+          backLabel={resolvedBackLabel}
+          addToCart={addToCart}
+          openProductDetail={openProductDetail}
+          getProductCartCount={getProductCartCount}
+          openCart={() => setCartOpen(true)}
+          openSideMenu={() => setSideMenuOpen(true)}
+          currency={tx(isEn, 'ج.م', 'EGP')}
+        />
+      )}
+      {isNoir && (
+        <NoirMenu
+          shop={shop}
+          displayName={displayShopName}
+          isEn={isEn}
+          toggleLang={toggleLang}
+          categories={categories}
+          allKey={ALL_CATEGORIES_KEY}
+          selectedCategory={selectedCategory}
+          setSelectedCategory={setSelectedCategory}
+          searchQuery={searchQuery}
+          setSearchQuery={setSearchQuery}
+          offerProducts={offerProducts}
+          filteredProducts={filteredProducts}
+          totalItemsCount={totalItemsCount}
+          cartSubtotal={cartSubtotal}
+          viewOnly={viewOnly}
+          onBack={onBack}
+          backLabel={resolvedBackLabel}
+          addToCart={addToCart}
+          openProductDetail={openProductDetail}
+          getProductCartCount={getProductCartCount}
+          openCart={() => setCartOpen(true)}
+          openSideMenu={() => setSideMenuOpen(true)}
+          currency={tx(isEn, 'ج.م', 'EGP')}
+        />
+      )}
+      {isAk && (
+        <AkeelMenu
+          shop={shop}
+          displayName={displayShopName}
+          isEn={isEn}
+          toggleLang={toggleLang}
+          dark={akDark}
+          setDark={setAkDarkPersist}
+          categories={categories}
+          allKey={ALL_CATEGORIES_KEY}
+          selectedCategory={selectedCategory}
+          setSelectedCategory={setSelectedCategory}
+          searchQuery={searchQuery}
+          setSearchQuery={setSearchQuery}
+          filteredProducts={filteredProducts}
+          cart={cart}
+          totalItemsCount={totalItemsCount}
+          cartSubtotal={cartSubtotal}
+          viewOnly={viewOnly}
+          onBack={onBack}
+          backLabel={resolvedBackLabel}
+          addOptionToCart={addOptionToCart}
+          incrementCartKey={incrementCartKey}
+          decrementCart={decrementCart}
+          openProductDetail={openProductDetail}
+          openCart={() => setCartOpen(true)}
+          openSideMenu={() => setSideMenuOpen(true)}
+          menuUrl={menuShareUrl}
+          mapsUrl={mapsUrl || undefined}
+          renderBranchBanner={renderBranchBanner}
+          multiBranch={multiBranch}
+          skin={isAkCharcoal ? 'charcoal' : ''}
+          heroImage={heroHeaderImage}
+        />
+      )}
+      {!isShb && !isAk && !isSry && !isNoir && !isSwift && (
+      <>
       {/* Top Sticky Menu Bar */}
       <header
         className={`sticky top-0 z-30 backdrop-blur-md border-b px-4 h-14 flex items-center justify-between transition-colors ${
@@ -1077,12 +1922,12 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
         {templateId === 'royal' ? (
           /* Royal Bistro Template Hero (Zain El Sham Navy/Ivory & Gold Signature) */
           <div className="relative overflow-hidden rounded-[18px] border border-[#E3DCCB] dark:border-[#2A3550] bg-gradient-to-br from-[#EFE9DA] via-[#F7F4ED] to-[#FFFFFF] dark:from-[#0A1120] dark:via-[#0E1526] dark:to-[#1B2540] shadow-sm">
-            {shop.coverImage && (
+            {heroHeaderImage && (
               <>
                 <img
                   loading="lazy"
                   decoding="async"
-                  src={shop.coverImage}
+                  src={heroHeaderImage}
                   alt={displayShopName}
                   referrerPolicy="no-referrer"
                   className="absolute inset-0 w-full h-full object-cover"
@@ -1112,7 +1957,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                     <div className="flex items-center gap-2.5 flex-wrap">
                       <h1
                         className={`text-2xl sm:text-3xl font-black tracking-tight ${
-                          shop.coverImage
+                          heroHeaderImage
                             ? 'text-[#F5F1E8]'
                             : 'text-[#20263A] dark:text-[#F5F1E8]'
                         }`}
@@ -1121,7 +1966,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                       </h1>
                       <span
                         className={`text-xs font-extrabold ${
-                          shop.coverImage
+                          heroHeaderImage
                             ? 'text-[#C9A35B]'
                             : 'text-[#A9813F] dark:text-[#C9A35B]'
                         }`}
@@ -1132,7 +1977,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
 
                     <p
                       className={`text-xs sm:text-[13px] font-semibold leading-relaxed ${
-                        shop.coverImage
+                        heroHeaderImage
                           ? 'text-[#F5F1E8]/85'
                           : 'text-[#6B6F7B] dark:text-[#8A93A6]'
                       }`}
@@ -1141,10 +1986,8 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                         shop.city,
                         shop.address,
                         initialTableLabel,
-                        shop.freeDelivery || Number(shop.deliveryFee || 0) === 0
-                          ? tx(isEn, 'توصيل مجاني', 'Free Delivery')
-                          : `${tx(isEn, 'التوصيل', 'Delivery')} ${formatMoney(Number(shop.deliveryFee || 0), shop.country, 0, isEn)}`,
-                        shop.deliveryTime || tx(isEn, '30-45 دقيقة', '30-45 mins'),
+                        deliverySummary,
+                        deliveryTimeLabel,
                       ]
                         .filter(Boolean)
                         .join(' · ')}
@@ -1162,11 +2005,12 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                     {tx(isEn, 'اسأل الشيف الذكي', 'Ask AI Chef')}
                   </button>
                   <a
-                    href={`https://wa.me/${toWhatsAppNumber(shop.whatsapp || SUPPORT_CONTACT.WHATSAPP_NUMBER)}`}
+                    href={shop.whatsapp ? `https://wa.me/${toWhatsAppNumber(shop.whatsapp)}` : '#'}
+                onClick={(e) => { if (!toWhatsAppNumber(shop.whatsapp)) { e.preventDefault(); window.alert(tx(isEn, 'رقم واتساب المطعم لسه مش مضاف. صاحب المطعم لازم يضيفه من الإعدادات.', 'This restaurant has not added its WhatsApp number yet.')); } }}
                     target="_blank"
                     rel="noreferrer"
                     className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-[12px] border font-bold text-xs whitespace-nowrap transition-colors ${
-                      shop.coverImage
+                      heroHeaderImage
                         ? 'bg-[#0E1526]/70 border-[#C9A35B]/50 text-[#F5F1E8] hover:border-[#C9A35B]'
                         : 'bg-white dark:bg-[#1B2540] border-[#E3DCCB] dark:border-[#2A3550] text-[#20263A] dark:text-[#F5F1E8] hover:border-[#A9813F] dark:hover:border-[#C9A35B]'
                     }`}
@@ -1181,12 +2025,12 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
         ) : templateId === 'minimal' ? (
           /* Minimal Template Hero: Quiet Architectural Header with Hairline Accent */
           <div className="py-5 border-b border-[#CFE3D5] dark:border-[#2C3D32] space-y-3">
-            {shop.coverImage && (
+            {heroHeaderImage && (
               <div className="relative h-32 sm:h-40 rounded-[18px] overflow-hidden border border-[#CFE3D5] dark:border-[#2C3D32]">
                 <img
                   loading="lazy"
                   decoding="async"
-                  src={shop.coverImage}
+                  src={heroHeaderImage}
                   alt={displayShopName}
                   referrerPolicy="no-referrer"
                   className="w-full h-full object-cover"
@@ -1218,10 +2062,8 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                       shop.city,
                       shop.address,
                       initialTableLabel,
-                      shop.freeDelivery || Number(shop.deliveryFee || 0) === 0
-                        ? tx(isEn, 'التوصيل مجاني', 'Free Delivery')
-                        : `${tx(isEn, 'التوصيل', 'Delivery')} ${formatMoney(Number(shop.deliveryFee || 0), shop.country, 0, isEn)}`,
-                      shop.deliveryTime || tx(isEn, '30-45 دقيقة', '30-45 mins'),
+                      deliverySummary,
+                      deliveryTimeLabel,
                     ]
                       .filter(Boolean)
                       .join(' · ')}
@@ -1229,7 +2071,8 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                 </div>
               </div>
               <a
-                href={`https://wa.me/${toWhatsAppNumber(shop.whatsapp || SUPPORT_CONTACT.WHATSAPP_NUMBER)}`}
+                href={shop.whatsapp ? `https://wa.me/${toWhatsAppNumber(shop.whatsapp)}` : '#'}
+                onClick={(e) => { if (!toWhatsAppNumber(shop.whatsapp)) { e.preventDefault(); window.alert(tx(isEn, 'رقم واتساب المطعم لسه مش مضاف. صاحب المطعم لازم يضيفه من الإعدادات.', 'This restaurant has not added its WhatsApp number yet.')); } }}
                 target="_blank"
                 rel="noreferrer"
                 style={{ borderColor: themeHex, color: effectiveDark ? '#BBF7D0' : themeHex }}
@@ -1243,7 +2086,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
         ) : (
           <div
             className={`relative overflow-hidden border shadow-xs ${
-              shop.coverImage
+              heroHeaderImage
                 ? `rounded-[24px] ${
                     templateId === 'modern'
                       ? 'min-h-[210px] sm:min-h-[250px]'
@@ -1256,12 +2099,12 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                   : templateStyles.heroShellClass
             }`}
           >
-            {shop.coverImage ? (
+            {heroHeaderImage ? (
               <>
                 <img
                   loading="lazy"
                   decoding="async"
-                  src={shop.coverImage}
+                  src={heroHeaderImage}
                   alt={shop.nameAr}
                   referrerPolicy="no-referrer"
                   className="absolute inset-0 w-full h-full object-cover"
@@ -1302,7 +2145,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                       src={shop.logoUrl}
                       alt={shop.nameAr}
                       className={`${templateId === 'compact' ? 'w-12 h-12 rounded-[14px]' : 'w-14 h-14 sm:w-16 sm:h-16 rounded-[18px]'} object-cover border-2 bg-white shadow-md shrink-0 ${
-                        shop.coverImage || templateId === 'modern'
+                        heroHeaderImage || templateId === 'modern'
                           ? 'border-white'
                           : 'border-[#CFE3D5] dark:border-[#2C3D32]'
                       }`}
@@ -1314,7 +2157,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                     <div className="flex flex-wrap items-center gap-2">
                       <h1
                         className={`${templateId === 'modern' ? 'text-2xl sm:text-3xl' : templateId === 'compact' ? 'text-lg sm:text-xl' : 'text-xl sm:text-2xl'} font-black ${
-                          shop.coverImage || templateId === 'modern'
+                          heroHeaderImage || templateId === 'modern'
                             ? 'text-white drop-shadow-xs'
                             : 'text-[#14201A] dark:text-[#E8F2EB]'
                         }`}
@@ -1323,7 +2166,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                       </h1>
                       <span
                         className={`text-xs font-extrabold ${
-                          shop.coverImage || templateId === 'modern'
+                          heroHeaderImage || templateId === 'modern'
                             ? 'text-[#BBF7D0]'
                             : 'text-[#15803D] dark:text-[#BBF7D0]'
                         }`}
@@ -1334,7 +2177,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                     {(shop.city || shop.address || initialTableLabel) && (
                       <p
                         className={`text-xs font-semibold truncate ${
-                          shop.coverImage || templateId === 'modern'
+                          heroHeaderImage || templateId === 'modern'
                             ? 'text-[#E8F2EB]/90'
                             : 'text-[#4B5B52] dark:text-[#A3B5AA]'
                         }`}
@@ -1346,7 +2189,8 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                 </div>
 
                 <a
-                  href={`https://wa.me/${toWhatsAppNumber(shop.whatsapp || SUPPORT_CONTACT.WHATSAPP_NUMBER)}`}
+                  href={shop.whatsapp ? `https://wa.me/${toWhatsAppNumber(shop.whatsapp)}` : '#'}
+                onClick={(e) => { if (!toWhatsAppNumber(shop.whatsapp)) { e.preventDefault(); window.alert(tx(isEn, 'رقم واتساب المطعم لسه مش مضاف. صاحب المطعم لازم يضيفه من الإعدادات.', 'This restaurant has not added its WhatsApp number yet.')); } }}
                   target="_blank"
                   rel="noreferrer"
                   style={{ backgroundColor: themeHex, borderColor: themeHex }}
@@ -1358,23 +2202,23 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-1 text-xs font-extrabold">
-                <span
-                  className={`inline-flex items-center gap-1.5 tabular-nums ${
-                    shop.coverImage || templateId === 'modern'
-                      ? 'text-white'
-                      : 'text-[#14532D] dark:text-[#BBF7D0]'
-                  }`}
-                >
-                  <Truck className="w-3.5 h-3.5 shrink-0" />
-                  {shop.freeDelivery || Number(shop.deliveryFee || 0) === 0
-                    ? tx(isEn, 'سعر التوصيل: مجاني', 'Delivery: Free')
-                    : `${tx(isEn, 'سعر التوصيل:', 'Delivery Fee:')} ${formatMoney(Number(shop.deliveryFee || 0), shop.country, 0, isEn)}`}
-                </span>
+                {deliveryChipLabel && (
+                  <span
+                    className={`inline-flex items-center gap-1.5 tabular-nums ${
+                      heroHeaderImage || templateId === 'modern'
+                        ? 'text-white'
+                        : 'text-[#14532D] dark:text-[#BBF7D0]'
+                    }`}
+                  >
+                    <Truck className="w-3.5 h-3.5 shrink-0" />
+                    {deliveryChipLabel}
+                  </span>
+                )}
 
                 {!shop.freeDelivery && Number(shop.freeDeliveryMinOrder || 0) > 0 && (
                   <span
                     className={`inline-flex items-center gap-1 tabular-nums ${
-                      shop.coverImage || templateId === 'modern'
+                      heroHeaderImage || templateId === 'modern'
                         ? 'text-[#FACC15]'
                         : 'text-[#B45309] dark:text-amber-300'
                     }`}
@@ -1384,24 +2228,25 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                   </span>
                 )}
 
-                <span
-                  className={`inline-flex items-center gap-1.5 ${
-                    shop.coverImage || templateId === 'modern'
-                      ? 'text-[#E8F2EB]'
-                      : 'text-[#4B5B52] dark:text-[#A3B5AA]'
-                  }`}
-                >
-                  <Clock className="w-3.5 h-3.5 shrink-0" />
-                  <span>
-                    {tx(isEn, 'وقت التوصيل:', 'Delivery Time:')}{' '}
-                    {shop.deliveryTime || tx(isEn, '30-45 دقيقة', '30-45 mins')}
+                {deliveryTimeLabel && (
+                  <span
+                    className={`inline-flex items-center gap-1.5 ${
+                      heroHeaderImage || templateId === 'modern'
+                        ? 'text-[#E8F2EB]'
+                        : 'text-[#4B5B52] dark:text-[#A3B5AA]'
+                    }`}
+                  >
+                    <Clock className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {tx(isEn, 'وقت التوصيل:', 'Delivery Time:')} {deliveryTimeLabel}
+                    </span>
                   </span>
-                </span>
+                )}
 
                 {!hasAnyExtraFeeEnabled && (
                   <span
                     className={`inline-flex items-center gap-1.5 ${
-                      shop.coverImage || templateId === 'modern'
+                      heroHeaderImage || templateId === 'modern'
                         ? 'text-[#BBF7D0]'
                         : 'text-[#15803D] dark:text-[#BBF7D0]'
                     }`}
@@ -1497,6 +2342,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                         ) : (
                           <Utensils className="w-9 h-9 text-[#15803D] opacity-60" />
                         )}
+
 
                         <span className="absolute top-2 right-2 px-2.5 py-0.5 rounded-full bg-[#FACC15] text-[#14201A] text-[11px] font-black shadow-xs">
                           {product.offerLabel || tx(isEn, 'عرض خاص', 'Special Offer')}
@@ -1651,9 +2497,14 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
 
         {/* Categories Bar Styled By Active Template */}
         <div
-          className={`flex items-center gap-2 overflow-x-auto no-scrollbar py-1.5 ${
-            templateId === 'minimal' ? 'border-b border-[#CFE3D5] dark:border-[#2C3D32] pb-2.5' : ''
-          }`}
+          data-catbar="1"
+          className={
+            templateId === 'elegant'
+              ? 'grid grid-cols-2 gap-2 py-1.5'
+              : `flex items-center gap-2 overflow-x-auto no-scrollbar py-1.5 ${
+                  templateId === 'minimal' ? 'border-b border-[#CFE3D5] dark:border-[#2C3D32] pb-2.5' : ''
+                }`
+          }
         >
           {offerProducts.length > 0 && (
             <button
@@ -1677,8 +2528,10 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                     ? { backgroundColor: themeHex, borderColor: themeHex, color: '#FFFFFF' }
                     : undefined
                 }
-                className={`px-4 py-2 text-sm font-extrabold whitespace-nowrap shrink-0 transition-colors ${
-                  templateId === 'royal' ? 'rounded-[10px]' : 'rounded-full'
+                className={`px-4 py-2 text-sm font-extrabold transition-colors ${
+                  templateId === 'elegant' ? 'rounded-[10px] text-center' : 'whitespace-nowrap shrink-0'
+                } ${
+                  templateId === 'royal' || templateId === 'elegant' ? 'rounded-[10px]' : 'rounded-full'
                 } ${
                   active
                     ? templateId === 'royal'
@@ -1693,9 +2546,50 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
           })}
         </div>
 
+        {(shop.branches || []).length > 1 && (
+          <div
+            data-testid="branch-picker"
+            className="rounded-2xl border border-[#CFE3D5] dark:border-[#2C3D32] bg-white dark:bg-[#18231C] p-3 space-y-2"
+          >
+            <div className={`text-xs font-extrabold ${branchChosen ? 'opacity-70' : 'text-[#92400E]'}`}>{branchChosen ? tx(isEn, 'اختر الفرع', 'Choose branch') : tx(isEn, 'اختار الفرع اللي هتطلب منه', 'Choose the branch you are ordering from')}</div>
+            <div className="flex gap-2 overflow-x-auto pb-1">
+              {(shop.branches || []).map((b, i) => (
+                <button
+                  key={i}
+                  type="button"
+                  onClick={() => setBranchIdx(i)}
+                  className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-extrabold border ${
+                    branchChosen && branchIdx === i
+                      ? 'bg-[#15803D] text-white border-[#15803D]'
+                      : 'bg-transparent text-[#15803D] dark:text-[#BBF7D0] border-[#CFE3D5] dark:border-[#2C3D32]'
+                  }`}
+                >
+                  {b.name || `الفرع ${i + 1}`}
+                </button>
+              ))}
+            </div>
+            {(() => {
+              const b = (shop.branches || [])[branchIdx];
+              if (!b) return null;
+              return (
+                <div className="text-xs font-semibold opacity-80 flex items-center gap-1 flex-wrap">
+                  <MapPin className="w-3.5 h-3.5 shrink-0 text-[#15803D]" />
+                  <span>{[b.city, b.address].filter(Boolean).join(' - ')}</span>
+                  {(b.workFrom || b.workTo) && <span>({b.workFrom || ''} - {b.workTo || ''})</span>}
+                  {b.googleMapsUrl && (
+                    <a href={b.googleMapsUrl} target="_blank" rel="noreferrer" className="text-[#15803D] dark:text-[#4ADE80] font-extrabold underline">
+                      {tx(isEn, 'الخريطة', 'Map')}
+                    </a>
+                  )}
+                </div>
+              );
+            })()}
+          </div>
+        )}
+
         {/* Section Title */}
-        <div className="flex items-center justify-between pt-1">
-          <h2 className="text-lg font-black">
+        <div className={luxeGrouped ? 'hidden' : 'flex items-center justify-between pt-1'}>
+          <h2 className="text-xl sm:text-2xl font-black">
             {selectedCategory === ALL_CATEGORIES_KEY
               ? tx(isEn, 'جميع الأصناف', 'All Menu Items')
               : selectedCategory}
@@ -1716,28 +2610,40 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
             </p>
           </div>
         ) : (
+          menuGroups.map((grp) => (
+            <React.Fragment key={grp.cat || 'all'}>
+              {grp.cat ? (
+                <h2 className="lx-sec-h">
+                  <span className="lx-sec-t">{grp.cat}</span>
+                  <span className="lx-sec-n">{tx(isEn, `${grp.items.length} صنف`, `${grp.items.length} items`)}</span>
+                </h2>
+              ) : null}
           <div
+            data-menu-grid="1"
             className={
+              luxeGrouped ? 'lx-grid2' :
               templateId === 'royal'
                 ? viewMode === 'list'
                   ? 'space-y-3'
-                  : 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5'
+                  : 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3.5'
                 : templateId === 'compact'
                   ? viewMode === 'list'
                     ? 'space-y-2'
-                    : 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5'
+                    : 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 sm:gap-2.5'
                   : templateId === 'minimal'
                     ? 'divide-y divide-[#CFE3D5] dark:divide-[#2C3D32] bg-[#FFFFFF] dark:bg-[#141F19] rounded-[20px] border border-[#CFE3D5] dark:border-[#2C3D32] overflow-hidden'
-                    : templateId === 'modern'
+                    : templateId === 'elegant'
+                      ? 'grid grid-cols-2 gap-3'
+                      : templateId === 'modern'
                       ? viewMode === 'list'
                         ? 'space-y-3'
-                        : 'grid grid-cols-1 md:grid-cols-2 gap-4'
+                        : 'grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4'
                       : viewMode === 'list'
                         ? 'space-y-3'
                         : 'grid grid-cols-2 md:grid-cols-3 gap-3'
             }
           >
-            {filteredProducts.map((product) => {
+            {grp.items.map((product) => {
               const inCartQty = getProductCartCount(product.id);
               const isFav = Boolean(favorites[product.id]);
               const options = getProductOptions(product);
@@ -1758,7 +2664,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                     <div className={viewMode === 'list' ? 'flex items-center gap-3.5 min-w-0 flex-1' : 'space-y-2.5'}>
                       <div
                         className={`relative overflow-hidden bg-[#EFE9DA] dark:bg-[#0A1120] border border-[#E3DCCB]/70 dark:border-[#2A3550] flex items-center justify-center shrink-0 ${
-                          viewMode === 'list' ? 'w-24 h-24 rounded-[10px]' : 'h-44 rounded-[10px]'
+                          viewMode === 'list' ? 'w-24 h-24 rounded-[10px]' : 'h-28 sm:h-44 rounded-[10px]'
                         }`}
                       >
                         {product.imageUrl && !brokenImages[product.id] ? (
@@ -1776,6 +2682,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                         ) : (
                           <Utensils className="w-9 h-9 text-[#A9813F] dark:text-[#C9A35B] opacity-70" />
                         )}
+
 
                         {product.isOffer && (
                           <span className="absolute top-2 right-2 px-2.5 py-0.5 rounded-[8px] bg-[#A9813F] dark:bg-[#C9A35B] text-white dark:text-[#0E1526] text-[10px] font-black shadow-xs">
@@ -1795,9 +2702,11 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                       </div>
 
                       <div className="space-y-1 min-w-0 flex-1">
-                        <div className="text-[11px] font-bold text-[#A9813F] dark:text-[#C9A35B] truncate">
-                          {product.category}
-                        </div>
+                        {grp.cat ? null : (
+                          <div className="text-[11px] font-bold text-[#A9813F] dark:text-[#C9A35B] truncate">
+                            {product.category}
+                          </div>
+                        )}
                         <h3 className="font-extrabold text-sm sm:text-base text-[#20263A] dark:text-[#F5F1E8] line-clamp-2 leading-snug">
                           {product.name}
                         </h3>
@@ -1811,13 +2720,14 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                     </div>
 
                     <div
+                      data-royal-foot="1"
                       className={`flex items-center justify-between gap-2 ${
                         viewMode === 'list' ? 'shrink-0' : 'pt-2 border-t border-[#E3DCCB]/60 dark:border-[#2A3550]'
                       }`}
                       onClick={(e) => e.stopPropagation()}
                     >
                       <div className="flex items-baseline gap-1.5 tabular-nums flex-wrap">
-                        <span className="text-base font-black text-[#A9813F] dark:text-[#C9A35B]">
+                        <span className="text-[15px] sm:text-base font-black whitespace-nowrap text-[#A9813F] dark:text-[#C9A35B]">
                           {displayPrice}
                         </span>
                         {product.isOffer && product.originalPrice && product.originalPrice > product.price && (
@@ -2108,13 +3018,98 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                 );
               }
 
+              // Template 6: Elegant No-Photo ("أنيق فاخر") — text-only 2-col cards, ivory & gold
+              if (templateId === 'elegant') {
+                return (
+                  <div
+                    key={product.id}
+                    onClick={() => openProductDetail(product)}
+                    className="cursor-pointer group transition-all bg-[#FFFDF6] dark:bg-[#1C1913] border border-[#E6DDC3] dark:border-[#3A3222] hover:border-[#A9813F] dark:hover:border-[#C9A35B] rounded-[14px] p-3.5 flex flex-col justify-between gap-2.5 hover:-translate-y-0.5"
+                  >
+                    <div className="space-y-1.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <h3 className="font-extrabold text-sm sm:text-[15px] text-[#2E2A1E] dark:text-[#F3ECDC] leading-snug">
+                          {product.name}
+                        </h3>
+                        {product.isOffer && (
+                          <span className="text-[10px] font-extrabold shrink-0 px-2 py-0.5 rounded-full bg-[#A9813F]/10 dark:bg-[#C9A35B]/15 text-[#A9813F] dark:text-[#C9A35B] border border-[#A9813F]/30 dark:border-[#C9A35B]/30">
+                            {product.offerLabel || tx(isEn, 'عرض', 'Offer')}
+                          </span>
+                        )}
+                      </div>
+                      <div className="h-px w-8 bg-[#A9813F]/50 dark:bg-[#C9A35B]/50 rounded-full" />
+                      {product.description && (
+                        <p className="text-[11px] font-normal text-[#7A7159] dark:text-[#B3A888] line-clamp-2 leading-relaxed">
+                          {product.description}
+                        </p>
+                      )}
+                      {renderCardOptionChips(product, options)}
+                    </div>
+                    <div
+                      className="flex items-center justify-between gap-2 pt-1 border-t border-[#E6DDC3]/70 dark:border-[#3A3222]/70"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div className="flex items-baseline gap-1.5 tabular-nums">
+                        <span className="text-sm font-black text-[#A9813F] dark:text-[#C9A35B]">
+                          {displayPrice}
+                        </span>
+                        {product.isOffer && product.originalPrice && product.originalPrice > product.price && (
+                          <span className="text-[11px] font-medium text-[#7A7159] dark:text-[#B3A888] line-through">
+                            {formatMoney(product.originalPrice, shop.country, undefined, isEn)}
+                          </span>
+                        )}
+                      </div>
+
+                      {inCartQty === 0 || options.length > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => openProductDetail(product)}
+                          data-gz-order disabled={!shop.acceptOrders}
+                          aria-label={tx(isEn, `إضافة ${product.name}`, `Add ${product.name}`)}
+                          className="px-3 py-1.5 rounded-full border-[1.5px] border-[#A9813F] dark:border-[#C9A35B] text-[#A9813F] dark:text-[#C9A35B] bg-transparent hover:bg-[#A9813F] hover:text-white dark:hover:bg-[#C9A35B] dark:hover:text-[#12100C] disabled:opacity-40 text-[11px] font-extrabold inline-flex items-center gap-1 tabular-nums transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>
+                            {inCartQty > 0
+                              ? `(${inCartQty})`
+                              : options.length > 0
+                                ? tx(isEn, 'اختر', 'Select')
+                                : tx(isEn, 'أضف', 'Add')}
+                          </span>
+                        </button>
+                      ) : (
+                        <div className="inline-flex items-center gap-1.5 border border-[#E6DDC3] dark:border-[#3A3222] rounded-full px-1.5 py-0.5">
+                          <button
+                            type="button"
+                            data-gz-order onClick={() => addToCart(product)}
+                            className="w-6 h-6 rounded-full bg-[#A9813F] dark:bg-[#C9A35B] text-white dark:text-[#12100C] flex items-center justify-center"
+                          >
+                            <Plus className="w-3 h-3" />
+                          </button>
+                          <span className="font-bold text-xs tabular-nums min-w-[14px] text-center text-[#2E2A1E] dark:text-[#F3ECDC]">
+                            {inCartQty}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => decrementCart(product.id)}
+                            className="w-6 h-6 rounded-full bg-[#F3ECD8] dark:bg-[#2E2718] text-[#A9813F] dark:text-[#C9A35B] flex items-center justify-center"
+                          >
+                            <Minus className="w-3 h-3" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              }
+
               // Template 2: Modern Editorial Showcase ("عصري")
               if (templateId === 'modern') {
                 return (
                   <div
                     key={product.id}
                     onClick={() => openProductDetail(product)}
-                    className="cursor-pointer flex items-stretch justify-between gap-4 transition-all bg-[#FFFFFF] dark:bg-[#18231C] rounded-[24px] p-4 border border-[#CFE3D5] dark:border-[#2C3D32] shadow-sm hover:-translate-y-0.5"
+                    className="cursor-pointer flex items-stretch justify-between gap-3 sm:gap-4 transition-all bg-[#FFFFFF] dark:bg-[#18231C] rounded-[18px] sm:rounded-[24px] p-3 sm:p-4 border border-[#CFE3D5] dark:border-[#2C3D32] shadow-sm hover:-translate-y-0.5"
                   >
                     <div className="flex-1 min-w-0 flex flex-col justify-between gap-2.5">
                       <div className="space-y-1.5">
@@ -2131,11 +3126,11 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                             </>
                           )}
                         </div>
-                        <h3 className="font-extrabold text-base sm:text-lg text-[#14201A] dark:text-[#E8F2EB] line-clamp-2 leading-snug">
+                        <h3 className="font-extrabold text-sm sm:text-lg text-[#14201A] dark:text-[#E8F2EB] line-clamp-2 leading-snug">
                           {product.name}
                         </h3>
                         {product.description && (
-                          <p className="text-xs font-medium text-[#4B5B52] dark:text-[#A3B5AA] line-clamp-2 leading-relaxed">
+                          <p className="text-[11px] sm:text-xs font-medium text-[#4B5B52] dark:text-[#A3B5AA] line-clamp-2 leading-relaxed">
                             {product.description}
                           </p>
                         )}
@@ -2149,7 +3144,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                         <div className="flex items-baseline gap-1.5 tabular-nums flex-wrap">
                           <span
                             style={effectiveDark ? undefined : { color: themeHex }}
-                            className="text-base font-black dark:text-[#BBF7D0]"
+                            className="text-[15px] sm:text-base font-black whitespace-nowrap dark:text-[#BBF7D0]"
                           >
                             {displayPrice}
                           </span>
@@ -2165,7 +3160,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                             data-gz-order onClick={() => openProductDetail(product)}
                             disabled={!shop.acceptOrders}
                             style={{ backgroundColor: themeHex }}
-                            className="px-4 py-2 rounded-full disabled:opacity-40 text-xs font-extrabold inline-flex items-center gap-1 tabular-nums text-white hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
+                            className="px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-full disabled:opacity-40 text-[11px] sm:text-xs font-extrabold inline-flex items-center gap-1 tabular-nums text-white hover:opacity-90 transition-opacity whitespace-nowrap shrink-0"
                           >
                             <Plus className="w-4 h-4" />
                             {inCartQty > 0
@@ -2199,7 +3194,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                       </div>
                     </div>
 
-                    <div className="relative w-28 h-28 sm:w-36 sm:h-36 rounded-[18px] bg-[#DCFCE7] dark:bg-[#173323] shrink-0 overflow-hidden flex items-center justify-center">
+                    <div className="relative w-24 h-24 sm:w-36 sm:h-36 rounded-[14px] sm:rounded-[18px] bg-[#DCFCE7] dark:bg-[#173323] shrink-0 overflow-hidden flex items-center justify-center">
                       {product.imageUrl && !brokenImages[product.id] ? (
                         <img
                           loading="lazy"
@@ -2373,6 +3368,8 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
               );
             })}
           </div>
+            </React.Fragment>
+          ))
         )}
       </div>
 
@@ -2388,11 +3385,41 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="space-y-1">
               <div className="font-extrabold text-sm">{displayShopName}</div>
-              {(shop.city || shop.address) && (
-                <div className="text-xs font-semibold opacity-75 flex items-center gap-1">
-                  <MapPin className="w-3.5 h-3.5 shrink-0 text-[#15803D]" />
-                  <span>{[shop.city, shop.address].filter(Boolean).join(' - ')}</span>
+              {(shop.branches || []).length > 1 ? (
+                <div className="space-y-1.5">
+                  {(shop.branches || []).map((branch, branchIdx) => (
+                    <div
+                      key={branchIdx}
+                      className="text-xs font-semibold opacity-75 flex items-center gap-1 flex-wrap"
+                    >
+                      <MapPin className="w-3.5 h-3.5 shrink-0 text-[#15803D]" />
+                      <span className="font-extrabold">{branch.name || `الفرع ${branchIdx + 1}`}:</span>
+                      <span>{[branch.city, branch.address].filter(Boolean).join(' - ')}</span>
+                      {(branch.workFrom || branch.workTo) && (
+                        <span className="opacity-80">
+                          ({branch.workFrom || '4م'} - {branch.workTo || '2ص'})
+                        </span>
+                      )}
+                      {branch.googleMapsUrl && (
+                        <a
+                          href={branch.googleMapsUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-[#15803D] dark:text-[#4ADE80] font-extrabold underline"
+                        >
+                          {tx(isEn, 'الخريطة', 'Map')}
+                        </a>
+                      )}
+                    </div>
+                  ))}
                 </div>
+              ) : (
+                (shop.city || shop.address) && (
+                  <div className="text-xs font-semibold opacity-75 flex items-center gap-1">
+                    <MapPin className="w-3.5 h-3.5 shrink-0 text-[#15803D]" />
+                    <span>{[shop.city, shop.address].filter(Boolean).join(' - ')}</span>
+                  </div>
+                )
               )}
             </div>
 
@@ -2428,7 +3455,8 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
 
           <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-current/10 text-xs font-bold">
             <a
-              href={`https://wa.me/${toWhatsAppNumber(shop.whatsapp || SUPPORT_CONTACT.WHATSAPP_NUMBER)}`}
+              href={shop.whatsapp ? `https://wa.me/${toWhatsAppNumber(shop.whatsapp)}` : '#'}
+                onClick={(e) => { if (!toWhatsAppNumber(shop.whatsapp)) { e.preventDefault(); window.alert(tx(isEn, 'رقم واتساب المطعم لسه مش مضاف. صاحب المطعم لازم يضيفه من الإعدادات.', 'This restaurant has not added its WhatsApp number yet.')); } }}
               target="_blank"
               rel="noreferrer"
               className="px-3 py-1 rounded-full bg-[#F6FBF7] dark:bg-[#0F1712] border border-[#CFE3D5] dark:border-[#2C3D32] text-[#15803D] dark:text-[#4ADE80] inline-flex items-center gap-1"
@@ -2471,10 +3499,236 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
             )}
           </div>
         </div>
+
       </footer>
+      </>
+      )}
+
+      {/* Swift (light app) template: slim bar, hero, round category chips, 2-column cards, bottom bar */}
+      {isSwift && (
+      <>
+        <header className="sw-top">
+          <button
+            type="button"
+            onClick={() => setSwiftSearchOpen((v) => !v)}
+            className={`sw-icon ${swiftSearchOpen ? 'is-on' : ''}`}
+            aria-label={tx(isEn, 'بحث', 'Search')}
+          >
+            <Search className="w-5 h-5" />
+          </button>
+          <div className="sw-loc">
+            <span className="sw-loc-k">{tx(isEn, 'الموقع', 'Location')}</span>
+            <span className="sw-loc-v">
+              {displayShopName}
+              {swiftArea ? ` · ${swiftArea}` : ''}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setOrdersPageOpen(true)}
+            className="sw-icon"
+            aria-label={tx(isEn, 'طلباتي', 'My orders')}
+          >
+            <Bell className="w-5 h-5" />
+            {customerOrders.length > 0 && <span className="sw-dot">{customerOrders.length}</span>}
+          </button>
+        </header>
+
+        {swiftSearchOpen && (
+          <div className="sw-search">
+            <Search className="w-4 h-4 shrink-0" />
+            <input
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={tx(isEn, 'ابحث عن صنف…', 'Search for a dish…')}
+              className="sw-search-in"
+              aria-label={tx(isEn, 'بحث في المنيو', 'Search the menu')}
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label={tx(isEn, 'مسح البحث', 'Clear search')}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+        )}
+
+        <div className="sw-wrap">
+          <section className="sw-hero">
+            <div className="sw-hero-in">
+              <h1 className="sw-hero-h">{displayShopName}</h1>
+              <p className="sw-hero-p">{swiftHeroLine}</p>
+              <button type="button" onClick={() => swiftScrollTo('swift-menu')} className="sw-hero-btn">
+                {tx(isEn, 'اطلب دلوقتي', 'Order now')}
+              </button>
+            </div>
+            {swiftHeroLogo ? (
+              <img
+                src={swiftHeroLogo}
+                alt={displayShopName}
+                className="sw-hero-logo"
+                loading="eager"
+              />
+            ) : swiftHeroPhoto ? (
+              <img
+                src={swiftHeroPhoto}
+                alt=""
+                className="sw-hero-img"
+                referrerPolicy="no-referrer"
+                loading="eager"
+              />
+            ) : null}
+          </section>
+
+          <div className="sw-chips" ref={swiftChipsRef}>
+            {categories.filter((c) => c !== ALL_CATEGORIES_KEY).map((cat, idx) => (
+              <button
+                key={cat}
+                type="button"
+                onClick={() => {
+                  setSwiftActiveCat(cat);
+                  swiftScrollTo(`sw-cat-${idx}`);
+                }}
+                className={`sw-chip ${swiftActiveCat === cat ? 'is-on' : ''}`}
+              >
+                <span className="sw-chip-ic">{swiftCatIcon(cat)}</span>
+                <span className="sw-chip-t">{cat}</span>
+              </button>
+            ))}
+          </div>
+
+          <div className="sw-sechead">
+            <h2>
+              {searchQuery.trim()
+                ? tx(isEn, 'نتائج البحث', 'Search results')
+                : tx(isEn, 'المنيو', 'Menu')}
+            </h2>
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                swiftScrollTo('sw-cat-0');
+              }}
+            >
+              {tx(isEn, 'شوف الكل', 'See all')}
+            </button>
+          </div>
+
+          {filteredProducts.length === 0 ? (
+            <div className="sw-empty">
+              <UtensilsCrossed className="w-7 h-7" />
+              <p>{tx(isEn, 'مفيش صنف بالاسم ده', 'No dish matches that search')}</p>
+              <button type="button" onClick={() => setSearchQuery('')}>
+                {tx(isEn, 'امسح البحث', 'Clear search')}
+              </button>
+            </div>
+          ) : (
+            menuGroups.map((grp, gi) => (
+              <section key={grp.cat || gi} id={`sw-cat-${gi}`} className="sw-block">
+                <h3 className="sw-cathead">
+                  <span>{grp.cat}</span>
+                  <span className="sw-catn">
+                    {tx(isEn, `${grp.items.length} صنف`, `${grp.items.length} items`)}
+                  </span>
+                </h3>
+                <div className="sw-grid">
+                  {grp.items.map((product) => {
+                    const options = getProductOptions(product);
+                    const displayPrice = getProductPriceDisplay(product, options);
+                    const inCartQty = getProductCartCount(product.id);
+                    const isFav = Boolean(swiftFavs[product.id]);
+                    return (
+                      <article
+                        key={product.id}
+                        className="sw-card"
+                        onClick={() => openProductDetail(product)}
+                      >
+                        <div className="sw-card-img">
+                          {product.imageUrl && !brokenImages[product.id] ? (
+                            <img
+                              loading="lazy"
+                              decoding="async"
+                              src={product.imageUrl}
+                              alt={product.name}
+                              referrerPolicy="no-referrer"
+                              onError={() => setBrokenImages((prev) => ({ ...prev, [product.id]: true }))}
+                            />
+                          ) : (
+                            <Utensils className="w-6 h-6" />
+                          )}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleSwiftFav(product.id);
+                            }}
+                            className={`sw-heart ${isFav ? 'is-on' : ''}`}
+                            aria-label={tx(isEn, 'حفظ في المفضلة', 'Save to favourites')}
+                            aria-pressed={isFav}
+                          >
+                            <Heart className={`w-3.5 h-3.5 ${isFav ? 'fill-current' : ''}`} />
+                          </button>
+                          {product.isOffer && (
+                            <span className="sw-offer">{tx(isEn, 'عرض', 'Offer')}</span>
+                          )}
+                        </div>
+                        <h4 className="sw-name">{product.name}</h4>
+                        {product.description && <p className="sw-desc">{product.description}</p>}
+                        {renderCardOptionChips(product, options)}
+                        <span className="sw-price">{displayPrice}</span>
+                        <button
+                          type="button"
+                          className="sw-add"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (inCartQty > 0) setCartOpen(true);
+                            else addToCart(product);
+                          }}
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          {options.length > 0
+                            ? tx(isEn, 'اختر', 'Select')
+                            : inCartQty > 0
+                              ? tx(isEn, `في السلة (${inCartQty})`, `In cart (${inCartQty})`)
+                              : tx(isEn, 'أضف للسلة', 'Add to cart')}
+                        </button>
+                      </article>
+                    );
+                  })}
+                </div>
+              </section>
+            ))
+          )}
+          <div id="swift-menu" />
+        </div>
+
+        <nav className="sw-bottom">
+          <button type="button" onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}>
+            <Home className="w-5 h-5" />
+            <span>{tx(isEn, 'الرئيسية', 'Home')}</span>
+          </button>
+          <button type="button" onClick={() => setCartOpen(true)} className="sw-bottom-cart">
+            <span className="sw-bottom-ic">
+              <ShoppingBag className="w-5 h-5" />
+              {totalItemsCount > 0 && <span className="sw-cartn">{totalItemsCount}</span>}
+            </span>
+            <span>{tx(isEn, 'السلة', 'Cart')}</span>
+          </button>
+          {swiftWaUrl && (
+            <a href={swiftWaUrl} target="_blank" rel="noreferrer">
+              <MessageCircle className="w-5 h-5" />
+              <span>{tx(isEn, 'واتساب', 'WhatsApp')}</span>
+            </a>
+          )}
+        </nav>
+      </>
+      )}
 
       {/* Bottom Floating Cart Bar */}
-      {totalItemsCount > 0 && (
+      {!isShb && !isAk && !isSry && !isNoir && !isSwift && totalItemsCount > 0 && (
         <div
           className={`fixed bottom-4 ${
             templateId === 'royal' ? 'left-4 right-4 sm:left-24 sm:right-24' : 'left-4 right-4 sm:left-24 sm:right-24'
@@ -2521,7 +3775,8 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
         onOpenChange={setChefChatOpen}
         onAddToCart={(prod) => addToCart(prod)}
         onOpenProductDetail={openProductDetail}
-        hasBottomDock={totalItemsCount > 0}
+        hasBottomDock={isSwift || totalItemsCount > 0}
+        dockRow={isAk}
         pendingQuestion={pendingChefQuestion}
         onPendingQuestionHandled={() => setPendingChefQuestion(null)}
       />
@@ -2539,7 +3794,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
       {/* Cart Slide-Up Drawer */}
       {cartOpen && (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 backdrop-blur-xs">
-          <div className="bg-[#F6FBF7] dark:bg-[#0F1712] w-full max-w-[560px] rounded-t-[24px] p-5 sm:p-6 max-h-[88vh] flex flex-col justify-between shadow-2xl border-t border-[#CFE3D5] dark:border-[#2C3D32]">
+          <div className="ak-cart bg-[#F6FBF7] dark:bg-[#0F1712] w-full max-w-[560px] rounded-t-[24px] p-5 sm:p-6 max-h-[88vh] flex flex-col justify-between shadow-2xl border-t border-[#CFE3D5] dark:border-[#2C3D32]">
             <div className="flex items-center justify-between pb-3 border-b border-[#CFE3D5] dark:border-[#2C3D32]">
               <h2 className="text-xl font-black">{tx(isEn, 'السلة', 'Your Cart')}</h2>
               <button
@@ -2552,6 +3807,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
             </div>
 
             <div className="overflow-y-auto py-4 space-y-5 flex-1">
+              {cartItems.length > 0 && renderBranchBanner('cart-branch-banner')}
               {cartItems.length === 0 ? (
                 <p className="text-center text-sm font-bold text-[#4B5B52] dark:text-[#A3B5AA] py-8">
                   {tx(isEn, 'السلة فارغة', 'Your cart is empty')}
@@ -2679,7 +3935,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 backdrop-blur-xs">
           <form
             onSubmit={handleConfirmOrder}
-            className="bg-[#F6FBF7] dark:bg-[#0F1712] w-full max-w-[560px] rounded-t-[24px] p-5 sm:p-6 max-h-[92vh] overflow-y-auto space-y-4 shadow-2xl border-t border-[#CFE3D5] dark:border-[#2C3D32]"
+            className="ak-sheet bg-[#F6FBF7] dark:bg-[#0F1712] w-full max-w-[560px] rounded-t-[24px] p-5 sm:p-6 max-h-[92vh] overflow-y-auto space-y-4 shadow-2xl border-t border-[#CFE3D5] dark:border-[#2C3D32]"
           >
             <div className="flex items-center justify-between pb-3 border-b border-[#CFE3D5] dark:border-[#2C3D32]">
               <h2 className="text-xl font-black">{tx(isEn, 'بيانات الطلب', 'Order Details')}</h2>
@@ -2691,6 +3947,8 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                 <X className="w-5 h-5" />
               </button>
             </div>
+
+            {renderBranchBanner('checkout-branch-banner')}
 
             {/* Order Type */}
             <div className="space-y-2">
@@ -2708,13 +3966,14 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                     key={opt.id}
                     type="button"
                     onClick={() => setOrderType(opt.id as typeof orderType)}
-                    className={`py-2.5 rounded-[14px] text-sm font-extrabold border-[1.5px] transition-colors ${
+                    className={`ak-otype py-2.5 rounded-[14px] text-sm font-extrabold border-[1.5px] transition-colors flex items-center justify-center gap-1.5 ${
                       orderType === opt.id
-                        ? 'bg-[#DCFCE7] dark:bg-[#173323] border-[#15803D] text-[#14532D] dark:text-[#BBF7D0]'
+                        ? 'on bg-[#DCFCE7] dark:bg-[#173323] border-[#15803D] text-[#14532D] dark:text-[#BBF7D0]'
                         : 'bg-[#FFFFFF] dark:bg-[#18231C] border-[#CFE3D5] dark:border-[#2C3D32]'
                     }`}
                   >
-                    {opt.label}
+                    {orderType === opt.id && <Check className="w-4 h-4 shrink-0" strokeWidth={3} />}
+                    <span>{opt.label}</span>
                   </button>
                 ))}
               </div>
@@ -2754,31 +4013,68 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                   }
                 )}
               </div>
+              {isVfc && !isDemo && (
+                <div className="rounded-2xl border-[1.5px] border-[#FCD34D] bg-[#FEF3C7] text-[#92400E] p-3 space-y-2">
+                  <div className="text-sm font-black">
+                    {tx(isEn, 'حوّل', 'Transfer')} {formatMoney(totals.total, shop.country, undefined, isEn)}{' '}
+                    {tx(isEn, 'على فودافون كاش:', 'to Vodafone Cash:')}
+                  </div>
+                  <div className="text-xl font-black tabular-nums" dir="ltr">
+                    {shop.vodafoneCashNumber || tx(isEn, 'المطعم هيبعتلك الرقم على واتساب', 'The restaurant will send you the number on WhatsApp')}
+                  </div>
+                  <p className="text-xs font-bold">
+                    {tx(isEn, 'طلبك مش هيتأكد إلا لما المطعم يتأكد إن الفلوس وصلت. ارفع صورة التحويل أو اكتب رقم العملية.', 'Your order is confirmed only after the restaurant sees the money. Attach the transfer screenshot or type the reference.')}
+                  </p>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={payRef}
+                    onChange={(e) => setPayRef(e.target.value)}
+                    placeholder={tx(isEn, 'رقم عملية التحويل (اختياري لو هترفع صورة)', 'Transfer reference (optional if you attach a screenshot)')}
+                    className="sf-inp text-[#14201A]"
+                  />
+                  <label className="block text-xs font-extrabold">
+                    {tx(isEn, 'صورة التحويل', 'Transfer screenshot')}
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={(e) => setPayFile(e.target.files?.[0] || null)}
+                      className="hidden"
+                    />
+                    <span className="mt-1 flex w-full cursor-pointer items-center justify-center rounded-xl border-2 border-dashed border-current px-3 py-3 text-sm font-extrabold">
+                      {payFile ? tx(isEn, 'تغيير الصورة', 'Change photo') : tx(isEn, '📷 اختر صورة التحويل', '📷 Choose transfer photo')}
+                    </span>
+                  </label>
+                  {payFile && <div className="text-xs font-bold">✔ {payFile.name}</div>}
+                </div>
+              )}
             </div>
 
             {/* Ordered Customer Fields */}
             <div className="space-y-3">
               <input
                 type="text"
-                required
+                data-f="name"
                 value={customerName}
                 onChange={(e) => setCustomerName(e.target.value)}
                 placeholder={tx(isEn, 'الاسم', 'Full Name')}
-                className="sf-inp"
+                className={`sf-inp ${missingFields.includes('name') ? '!border-red-500 !ring-2 !ring-red-300' : ''}`}
               />
               <input
                 type="tel"
-                required
+                data-f="phone"
                 dir="ltr"
                 value={customerPhone}
                 onChange={(e) => setCustomerPhone(e.target.value)}
                 placeholder={tx(isEn, 'الهاتف', 'Phone Number')}
-                className={`sf-inp ${isEn ? 'text-left' : 'text-right'}`}
+                className={`sf-inp ${isEn ? 'text-left' : 'text-right'} ${missingFields.includes('phone') ? '!border-red-500 !ring-2 !ring-red-300' : ''}`}
               />
 
               {orderType === 'pickup' ? (
                 <div className="rounded-[16px] bg-[#DCFCE7] dark:bg-[#173323] border border-[#86EFAC] dark:border-[#2C3D32] p-3.5 text-sm font-bold text-[#14532D] dark:text-[#BBF7D0]">
-                  {tx(isEn, 'الاستلام من: الفرع الرئيسي', 'Pickup from: Main Branch')}
+                  {multiBranch
+                    ? tx(isEn, `الاستلام من: ${(shop.branches || [])[branchIdx]?.name || 'الفرع الرئيسي'}`, `Pickup from: ${(shop.branches || [])[branchIdx]?.name || 'Main Branch'}`)
+                    : tx(isEn, 'الاستلام من: الفرع الرئيسي', 'Pickup from: Main Branch')}
                 </div>
               ) : orderType === 'table' ? (
                 <input
@@ -2790,13 +4086,28 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                 />
               ) : orderType === 'delivery' ? (
                 <>
+                  {requiresAreaChoice && (
+                    <select
+                      data-f="area"
+                      value={deliveryArea}
+                      onChange={(e) => setDeliveryArea(e.target.value)}
+                      className={`sf-inp ${missingFields.includes('area') ? '!border-red-500 !ring-2 !ring-red-300' : ''}`}
+                    >
+                      <option value="">{tx(isEn, 'اختر منطقة التوصيل', 'Choose delivery area')}</option>
+                      {areaList.map((a) => (
+                        <option key={a.name} value={a.name}>
+                          {a.name} - {Number(a.fee) > 0 ? `${a.fee} ${tx(isEn, 'جنيه', 'EGP')}` : tx(isEn, 'مجاناً', 'Free')}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                   <input
                     type="text"
-                    required
+                    data-f="address"
                     value={address}
                     onChange={(e) => setAddress(e.target.value)}
                     placeholder={tx(isEn, 'العنوان', 'Delivery Address')}
-                    className="sf-inp"
+                    className={`sf-inp ${missingFields.includes('address') ? '!border-red-500 !ring-2 !ring-red-300' : ''}`}
                   />
                   <div className="grid grid-cols-2 gap-3">
                     <input
@@ -2829,18 +4140,26 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
             {/* Detailed Calculation: Food + Delivery (+ Optional Fees ONLY if enabled) */}
             <div className="bg-[#FFFFFF] dark:bg-[#18231C] border border-[#CFE3D5] dark:border-[#2C3D32] rounded-[20px] p-4 space-y-2 text-sm font-bold">
               <div className="flex justify-between">
-                <span>{tx(isEn, 'سعر الأكل', 'Subtotal')}</span>
+                <span>{tx(isEn, 'المجموع الفرعي', 'Subtotal')}</span>
                 <span className="tabular-nums">
                   {formatMoney(totals.subtotal, shop.country, undefined, isEn)}
                 </span>
               </div>
-              {orderType === 'delivery' && (
+              {orderType === 'delivery' && !plusDelivery && (
                 <div className="flex justify-between text-[#4B5B52] dark:text-[#A3B5AA]">
-                  <span>{tx(isEn, 'سعر التوصيل', 'Delivery Fee')}</span>
+                  <span>{tx(isEn, 'سعر التوصيل', 'Delivery Fee')}{pickedArea ? ` - ${pickedArea.name}` : ''}</span>
                   <span className="tabular-nums font-extrabold text-[#15803D] dark:text-[#BBF7D0]">
-                    {totals.freeDeliveryApplied
+                    {areaMode
+                      ? requiresAreaChoice
+                        ? pickedArea
+                          ? formatMoney(totals.deliveryFee, shop.country, undefined, isEn)
+                          : tx(isEn, 'اختر المنطقة', 'Choose area')
+                        : tx(isEn, 'حسب المنطقة', 'By area')
+                      : totals.freeDeliveryApplied
                       ? tx(isEn, 'مجاناً', 'Free')
-                      : formatMoney(totals.deliveryFee, shop.country, undefined, isEn)}
+                      : Number(totals.deliveryFee) > 0
+                      ? formatMoney(totals.deliveryFee, shop.country, undefined, isEn)
+                      : tx(isEn, 'يحدده المطعم', 'Set by restaurant')}
                   </span>
                 </div>
               )}
@@ -2877,13 +4196,20 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                 <span>{tx(isEn, 'الإجمالي', 'Total')}</span>
                 <span className="text-[#15803D] dark:text-[#BBF7D0] tabular-nums">
                   {formatMoney(totals.total, shop.country, undefined, isEn)}
+                  {plusDelivery ? tx(isEn, ' + التوصيل', ' + delivery') : ''}
                 </span>
               </div>
             </div>
 
             {checkoutError && (
-              <div className="rounded-[16px] bg-[#FEF9C3] border border-[#FACC15] p-3 text-xs font-bold text-[#14201A]">
+              <div className="rounded-[16px] bg-[#FEE2E2] border border-[#F87171] p-3 text-sm font-extrabold text-[#991B1B]">
                 {checkoutError}
+              </div>
+            )}
+
+            {!isDemo && !toWhatsAppNumber(shop.whatsapp) && (
+              <div className="rounded-[16px] bg-[#FEF3C7] border border-[#F59E0B] p-3 text-xs font-extrabold text-[#92400E]">
+                {tx(isEn, 'رقم واتساب المطعم لسه مش مضاف، فمش هيتفتح واتساب بعد الطلب. الطلب هيتسجل عند المطعم، وصاحب المطعم لازم يضيف الرقم من الإعدادات.', 'This restaurant has not added its WhatsApp number yet, so WhatsApp will not open after ordering. Your order is still recorded; the owner must add the number in settings.')}
               </div>
             )}
 
@@ -2901,12 +4227,18 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
 
               <a
                 href={buildWhatsAppOrderUrl({
-                  whatsappPhone: shop.whatsapp || SUPPORT_CONTACT.WHATSAPP_NUMBER,
+                  whatsappPhone: shop.whatsapp || '',
                   shopName: displayShopName,
                   orderType,
                   customerName,
                   customerPhone,
-                  address: orderType === 'pickup' ? tx(isEn, 'استلام من الفرع', 'Branch Pickup') : address,
+                  address:
+                    orderType === 'pickup'
+                      ? tx(isEn, 'استلام من الفرع', 'Branch Pickup')
+                      : orderType === 'delivery' && pickedArea
+                        ? `${pickedArea.name} - ${address}`
+                        : address,
+                  deliveryArea: orderType === 'delivery' && pickedArea ? pickedArea.name : '',
                   floor,
                   apartment,
                   tableLabel,
@@ -2918,6 +4250,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                   ),
                   subtotal: totals.subtotal,
                   deliveryFee: totals.deliveryFee,
+                  freeDeliveryApplied: totals.freeDeliveryApplied,
                   serviceFee: totals.serviceFee,
                   vat: totals.vat,
                   packagingFee: totals.packagingFee,
@@ -2926,6 +4259,13 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                 })}
                 target="_blank"
                 rel="noreferrer"
+                onClick={(ev) => {
+                  const bad = validateCheckout();
+                  if (bad.length) {
+                    ev.preventDefault();
+                    reportMissing(bad);
+                  }
+                }}
                 className="w-full py-3 px-5 rounded-full bg-[#DCFCE7] dark:bg-[#173323] border border-[#86EFAC] dark:border-[#2C3D32] text-[#14532D] dark:text-[#BBF7D0] font-extrabold text-sm flex items-center justify-center gap-2 hover:opacity-95 transition-opacity"
               >
                 <MessageCircle className="w-4 h-4" />
@@ -2944,28 +4284,76 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
           <div className="sf-card max-w-md w-full p-6 text-center space-y-4 shadow-xl">
             <CheckCircle2 className="w-14 h-14 text-[#15803D] mx-auto" />
             <h3 className="text-xl font-black">
-              {tx(isEn, 'تم استلام طلبك بنجاح!', 'Order Received Successfully!')}
+              {placedOrder.status === 'awaiting_payment'
+                ? tx(isEn, 'طلبك في انتظار تأكيد الدفع', 'Your order is awaiting payment confirmation')
+                : placedOrder.status === 'awaiting_whatsapp'
+                ? tx(isEn, 'خطوة أخيرة: ابعت الطلب على واتساب', 'Last step: send the order on WhatsApp')
+                : tx(isEn, 'تم استلام طلبك بنجاح!', 'Order Received Successfully!')}
             </h3>
             <p className="text-sm font-bold text-[#4B5B52] dark:text-[#A3B5AA] tabular-nums">
               {tx(isEn, `رقم الطلب: #${placedOrder.orderNumber}`, `Order Number: #${placedOrder.orderNumber}`)}
             </p>
+            {(() => {
+              const m = String(placedOrder.notes || '').match(/الفرع: ([^|]+)/);
+              return m ? (
+                <div data-testid="confirm-branch" className="rounded-2xl bg-[#DCFCE7] dark:bg-[#173323] border border-[#86EFAC] dark:border-[#2C3D32] p-3 text-sm font-black text-[#14532D] dark:text-[#BBF7D0] flex items-center justify-center gap-1.5">
+                  <MapPin className="w-4 h-4 shrink-0" />
+                  <span>{tx(isEn, 'الفرع:', 'Branch:')} {m[1].trim()}</span>
+                </div>
+              ) : null;
+            })()}
+            <div className="rounded-2xl border border-[#CFE3D5] dark:border-[#2C3D32] p-3 text-sm font-bold space-y-1 text-start">
+              {placedOrder.orderType === 'delivery' && placedOrder.deliveryArea && (
+                <div className="flex justify-between"><span>{tx(isEn, 'منطقة التوصيل', 'Delivery area')}</span><span>{placedOrder.deliveryArea}</span></div>
+              )}
+              <div className="flex justify-between"><span>{tx(isEn, 'سعر الأكل', 'Subtotal')}</span><span className="tabular-nums">{formatMoney(placedOrder.subtotal, shop.country, undefined, isEn)}</span></div>
+              {placedOrder.orderType === 'delivery' && (Number(placedOrder.deliveryFee) > 0 || areaList.length > 0) && (
+                <div className="flex justify-between"><span>{tx(isEn, 'سعر التوصيل', 'Delivery Fee')}</span><span className="tabular-nums">{Number(placedOrder.deliveryFee) > 0 ? formatMoney(Number(placedOrder.deliveryFee) || 0, shop.country, undefined, isEn) : tx(isEn, 'حسب المنطقة', 'By area')}</span></div>
+              )}
+            </div>
             <p className="text-lg font-black text-[#15803D] dark:text-[#BBF7D0] tabular-nums">
               {tx(isEn, 'الإجمالي:', 'Total:')} {formatMoney(placedOrder.total, shop.country, undefined, isEn)}
+              {placedOrder.orderType === 'delivery' && !(Number(placedOrder.deliveryFee) > 0) && areaList.length === 0 ? tx(isEn, ' + التوصيل', ' + delivery') : ''}
             </p>
+            {placedOrder.status === 'awaiting_payment' && (
+              <p className="text-sm font-extrabold text-[#92400E] bg-[#FEF3C7] border border-[#FCD34D] rounded-2xl p-3">
+                {tx(isEn, 'الطلب مش مؤكد لسه. المطعم هيأكده أول ما يتأكد إن التحويل وصله.', 'Not confirmed yet. The restaurant confirms it once the transfer arrives.')}
+              </p>
+            )}
+            {placedOrder.status === 'awaiting_whatsapp' && (
+              <p className="text-sm font-extrabold text-[#92400E] bg-[#FEF3C7] border border-[#FCD34D] rounded-2xl p-3">
+                {tx(isEn, 'طلبك لسه مش مؤكد. اضغط الزر الأخضر وابعت الرسالة على واتساب عشان المطعم يستلم الطلب.', 'Your order is not confirmed yet. Tap the green button and send the WhatsApp message so the restaurant receives it.')}
+              </p>
+            )}
             <a
+              onClick={() => {
+                if (placedOrder.status === 'awaiting_whatsapp') {
+                  const oid = placedOrder.id;
+                  void confirmOrderWhatsappSent(shop.id, oid);
+                  const mark = (o: Order): Order => (o.id === oid ? { ...o, status: 'new' } : o);
+                  setPlacedOrder((o) => (o ? mark(o) : o));
+                  setCustomerOrders((prev) => {
+                    const next = prev.map(mark);
+                    try { localStorage.setItem(`sofrtek_customer_orders_${shop.id}`, JSON.stringify(next)); } catch { /* ignore */ }
+                    return next;
+                  });
+                }
+              }}
               href={buildWhatsAppOrderUrl({
-                whatsappPhone: shop.whatsapp || SUPPORT_CONTACT.WHATSAPP_NUMBER,
+                whatsappPhone: shop.whatsapp || '',
                 shopName: displayShopName,
                 orderNumber: placedOrder.orderNumber,
                 orderType: placedOrder.orderType,
                 customerName: placedOrder.customerName,
                 customerPhone: placedOrder.customerPhone,
                 address: placedOrder.address,
+                deliveryArea: placedOrder.deliveryArea,
                 floor: placedOrder.floor,
                 apartment: placedOrder.apartment,
                 tableLabel: placedOrder.tableLabel,
                 notes: placedOrder.notes,
                 paymentMethod: placedOrder.paymentMethod,
+                paymentRef: placedOrder.paymentRef,
                 itemsSummary: placedOrder.itemSummary || [],
                 subtotal: placedOrder.subtotal,
                 deliveryFee: placedOrder.deliveryFee,
@@ -2977,13 +4365,64 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
               })}
               target="_blank"
               rel="noreferrer"
-              className="w-full py-3 px-4 rounded-full bg-[#15803D] hover:bg-[#166534] text-white font-extrabold text-sm inline-flex items-center justify-center gap-2 transition-colors"
+              className="w-full py-4 px-4 rounded-full bg-[#15803D] hover:bg-[#166534] text-white font-extrabold text-base shadow-lg ring-4 ring-[#86EFAC] inline-flex items-center justify-center gap-2 transition-colors"
             >
               <MessageCircle className="w-4 h-4" />
               <span>
-                {tx(isEn, 'إرسال نسخة من الطلب عبر واتساب', 'Send Order Copy via WhatsApp')}
+                {placedOrder.status === 'awaiting_whatsapp' || waFallback
+                  ? tx(isEn, 'ابعت الطلب على واتساب', 'Send order on WhatsApp')
+                  : tx(isEn, 'إرسال نسخة من الطلب عبر واتساب', 'Send Order Copy via WhatsApp')}
               </span>
             </a>
+            <p className="text-[10px] text-center opacity-50">v2.44 · {(Array.from(document.scripts).map((x) => x.src).find((x) => /assets\/index-/.test(x)) || '').match(/index-([A-Za-z0-9_-]+)\.js/)?.[1] || ''} · {(() => { const u = navigator.userAgent || ''; return /FBAN|FBAV|FB_IAB/i.test(u) ? 'FB-app' : /Instagram/i.test(u) ? 'IG-app' : /DuckDuckGo/i.test(u) ? 'DDG' : /SamsungBrowser/i.test(u) ? 'Samsung' : /Firefox/i.test(u) ? 'Firefox' : /OPR\//.test(u) ? 'Opera' : /EdgA/i.test(u) ? 'Edge' : /Chrome/.test(u) ? 'Chrome' : /Safari/.test(u) ? 'Safari' : 'other'; })()}</p>
+            {waFallback && placedOrder.status !== 'awaiting_whatsapp' && (
+              <p className="text-base font-extrabold text-[#92400E] bg-[#FEF3C7] border-2 border-[#F59E0B] rounded-2xl p-3.5">
+                {tx(isEn, 'طلبك اتسجل عند المطعم. لو واتساب مفتحش لوحده، اضغط الزر الأخضر وابعت الرسالة.', 'Your order is saved. If WhatsApp did not open by itself, tap the green button and send the message.')}
+              </p>
+            )}
+            {waFallback && (() => {
+              try {
+                const u = new URL(
+                  buildWhatsAppOrderUrl({
+                    whatsappPhone: shop.whatsapp || '',
+                    shopName: displayShopName,
+                    orderNumber: placedOrder.orderNumber,
+                    orderType: placedOrder.orderType,
+                    customerName: placedOrder.customerName,
+                    customerPhone: placedOrder.customerPhone,
+                    address: placedOrder.address,
+                    deliveryArea: placedOrder.deliveryArea,
+                    floor: placedOrder.floor,
+                    apartment: placedOrder.apartment,
+                    tableLabel: placedOrder.tableLabel,
+                    notes: placedOrder.notes,
+                    paymentMethod: placedOrder.paymentMethod,
+                    paymentRef: placedOrder.paymentRef,
+                    itemsSummary: placedOrder.itemSummary || [],
+                    subtotal: placedOrder.subtotal,
+                    deliveryFee: placedOrder.deliveryFee,
+                    serviceFee: placedOrder.serviceFee,
+                    vat: placedOrder.vat,
+                    packagingFee: placedOrder.packagingFee,
+                    total: placedOrder.total,
+                    isEn,
+                  })
+                );
+                const phone = u.pathname.replace(/\D/g, '');
+                const href = `whatsapp://send?phone=${phone}&text=${encodeURIComponent(u.searchParams.get('text') || '')}`;
+                return (
+                  <a
+                    href={href}
+                    className="w-full py-3 px-4 rounded-full border-2 border-[#15803D] text-[#15803D] font-extrabold text-sm inline-flex items-center justify-center gap-2"
+                  >
+                    <MessageCircle className="w-4 h-4" />
+                    <span>{tx(isEn, 'فتح تطبيق واتساب مباشرة', 'Open the WhatsApp app directly')}</span>
+                  </a>
+                );
+              } catch {
+                return null;
+              }
+            })()}
             <div className="flex gap-3 pt-1">
               <button
                 type="button"
@@ -3123,7 +4562,8 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                   {tx(isEn, 'موقعنا على الخريطة', 'Location on Maps')}
                 </a>
                 <a
-                  href={`https://wa.me/${toWhatsAppNumber(shop.whatsapp || SUPPORT_CONTACT.WHATSAPP_NUMBER)}`}
+                  href={shop.whatsapp ? `https://wa.me/${toWhatsAppNumber(shop.whatsapp)}` : '#'}
+                onClick={(e) => { if (!toWhatsAppNumber(shop.whatsapp)) { e.preventDefault(); window.alert(tx(isEn, 'رقم واتساب المطعم لسه مش مضاف. صاحب المطعم لازم يضيفه من الإعدادات.', 'This restaurant has not added its WhatsApp number yet.')); } }}
                   target="_blank"
                   rel="noreferrer"
                   className="w-full flex items-center gap-3 px-4 py-3 rounded-[16px] bg-[#FFFFFF] dark:bg-[#18231C] border border-[#CFE3D5] dark:border-[#2C3D32] text-start"
@@ -3165,6 +4605,25 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
               <div>
                 {tx(isEn, 'ساعات العمل:', 'Opening Hours:')} {shop.workFrom || '4م'} - {shop.workTo || '2ص'}
               </div>
+              {(shop.branches || []).length > 1 && (
+                <div>
+                  {tx(isEn, 'الفروع:', 'Branches:')}
+                  <ul className="mt-1 space-y-1">
+                    {(shop.branches || []).map((branch, branchIdx) => (
+                      <li key={branchIdx}>
+                        <span className="font-extrabold">{branch.name || `الفرع ${branchIdx + 1}`}:</span>{' '}
+                        {[branch.city, branch.address].filter(Boolean).join(' - ')}
+                        {(branch.workFrom || branch.workTo) && (
+                          <>
+                            {' '}
+                            · {branch.workFrom || '4م'} - {branch.workTo || '2ص'}
+                          </>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
             {typeof shop.latitude === 'number' &&
               typeof shop.longitude === 'number' &&
@@ -3289,6 +4748,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                 <Utensils className="w-16 h-16 text-[#15803D] opacity-60" />
               )}
 
+
               <button
                 type="button"
                 onClick={() => setDetailProduct(null)}
@@ -3406,7 +4866,9 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                             </span>
                           </div>
                           <span className="text-sm font-black text-[#15803D] dark:text-[#BBF7D0] tabular-nums shrink-0">
-                            {formatMoney(opt.price, shop.country, undefined, isEn)}
+                            {opt.price > 0
+                              ? formatMoney(opt.price, shop.country, undefined, isEn)
+                              : tx(isEn, 'السعر عند الطلب', 'Price on request')}
                           </span>
                         </button>
                       );
@@ -3478,7 +4940,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
 
               <button
                 type="button"
-                data-gz-order disabled={!shop.acceptOrders}
+                data-gz-order disabled={!shop.acceptOrders || !(activeDetailUnitPrice > 0)}
                 onClick={addDetailToCart}
                 className="flex-1 py-3.5 px-5 rounded-full glass-btn-primary disabled:opacity-40 font-extrabold text-sm sm:text-base flex items-center justify-between gap-2 shadow-md tabular-nums"
               >

@@ -16,13 +16,14 @@
     <meta property="og:image" content="https://ghazalo.vercel.app/pwa-512x512.png" />
     <meta property="og:url" content="https://ghazalo.vercel.app/" />
     <meta name="robots" content="index, follow" />
+    <link rel="canonical" href="https://ghazalo.vercel.app/" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
     <link rel="icon" type="image/jpeg" href="/assets/aistudio/IMG-20261120-WA6738_8ef9b827.jpg" />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800&family=Outfit:wght@600;700;800&family=IBM+Plex+Mono:wght@500;600&display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800&family=Tajawal:wght@400;500;700;800&family=Outfit:wght@600;700;800&family=IBM+Plex+Mono:wght@500;600&display=swap" rel="stylesheet" />
     <script>
       window.dataLayer = window.dataLayer || [];
       window.gtag = window.gtag || function () { window.dataLayer.push(arguments); };
@@ -42,9 +43,78 @@
         }
       }
     </script>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "WebSite",
+        "name": "Ghazalo",
+        "alternateName": "غزالو",
+        "url": "https://ghazalo.vercel.app/"
+      }
+    </script>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "Organization",
+        "name": "Ghazalo",
+        "alternateName": "غزالو",
+        "url": "https://ghazalo.vercel.app/",
+        "logo": "https://ghazalo.vercel.app/pwa-512x512.png"
+      }
+    </script>
   </head>
   <body class="bg-[#F6FBF7] text-[#14201A] dark:bg-[#0F1712] dark:text-[#E8F2EB] antialiased selection:bg-[#DCFCE7] selection:text-[#14532D]">
     <div id="root"></div>
+    <noscript>
+      <div dir="rtl" style="font-family:Cairo,Arial,sans-serif;text-align:center;padding:24px">
+        <a href="/restaurants" style="color:#15803D;font-weight:700">كل المطاعم على غزالو</a>
+      </div>
+    </noscript>
+    <script>
+      // Boot watchdog: after a deploy the service worker can keep serving an old app shell whose
+      // JS chunks no longer exist, which leaves the screen stuck on the loader forever. If the app
+      // has not mounted a few seconds after load, drop the service worker and cached shell once,
+      // then reload. Guarded per tab so it can never loop.
+      (function () {
+        var KEY = 'gz_sw_heal';
+        try {
+          if (sessionStorage.getItem(KEY) === '1') return;
+        } catch (e) {
+          return;
+        }
+        setTimeout(function () {
+          var root = document.getElementById('root');
+          if (root && root.childElementCount > 0) return;
+          if (navigator.onLine === false) return;
+          try {
+            sessionStorage.setItem(KEY, '1');
+          } catch (e) {
+            return;
+          }
+          try {
+            if (navigator.serviceWorker) {
+              navigator.serviceWorker.getRegistrations().then(function (rs) {
+                rs.forEach(function (r) {
+                  r.unregister();
+                });
+              });
+            }
+          } catch (e) {}
+          try {
+            if (window.caches) {
+              caches.keys().then(function (ks) {
+                ks.forEach(function (k) {
+                  caches.delete(k);
+                });
+              });
+            }
+          } catch (e) {}
+          setTimeout(function () {
+            location.reload();
+          }, 400);
+        }, 12000);
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

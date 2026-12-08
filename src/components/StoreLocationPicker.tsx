@@ -22,8 +22,9 @@ import { tx } from '../utils/uiLang';
 
 const DEFAULT_EGYPT_CENTER = { lat: 30.0444, lng: 31.2357 };
 
-const LEAFLET_JS = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
-const LEAFLET_CSS = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.css';
+const LEAFLET_JS = '/vendor/leaflet/leaflet.js';
+const LEAFLET_CSS = '/vendor/leaflet/leaflet.css';
+const LEAFLET_JS_CDN = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js';
 let leafletPromise: Promise<any> | null = null;
 
 function loadLeaflet(): Promise<any> {
@@ -42,8 +43,16 @@ function loadLeaflet(): Promise<any> {
     script.async = true;
     script.onload = () => resolve((window as any).L);
     script.onerror = () => {
-      leafletPromise = null;
-      reject(new Error('leaflet load failed'));
+      // own copy failed: try the CDN once
+      const cdn = document.createElement('script');
+      cdn.src = LEAFLET_JS_CDN;
+      cdn.async = true;
+      cdn.onload = () => resolve((window as any).L);
+      cdn.onerror = () => {
+        leafletPromise = null;
+        reject(new Error('leaflet load failed'));
+      };
+      document.head.appendChild(cdn);
     };
     document.head.appendChild(script);
   });
@@ -56,11 +65,12 @@ interface OsmMapProps {
   readOnly: boolean;
   isEn: boolean;
   accuracy?: number | null;
+  centerTick?: number;
   onPick: (lat: number, lng: number) => void;
 }
 
 /** Free OpenStreetMap map (no API key). Tap to pin, drag the pin to adjust. Works on weak phones. */
-const OsmMap: React.FC<OsmMapProps> = ({ position, panTarget, readOnly, isEn, accuracy, onPick }) => {
+const OsmMap: React.FC<OsmMapProps> = ({ position, panTarget, readOnly, isEn, accuracy, centerTick = 0, onPick }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<any>(null);
   const markerRef = useRef<any>(null);
@@ -157,6 +167,15 @@ const OsmMap: React.FC<OsmMapProps> = ({ position, panTarget, readOnly, isEn, ac
 
   useEffect(() => {
     const map = mapRef.current;
+    if (!map || !ready || !centerTick || readOnly) return;
+    const c = map.getCenter();
+    map._ensureMarker?.(c.lat, c.lng);
+    onPickRef.current(c.lat, c.lng);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [centerTick]);
+
+  useEffect(() => {
+    const map = mapRef.current;
     if (!map || !ready || !panTarget) return;
     map.setView([panTarget.lat, panTarget.lng], Math.max(map.getZoom(), 16));
   }, [panTarget, ready]);
@@ -175,6 +194,14 @@ const OsmMap: React.FC<OsmMapProps> = ({ position, panTarget, readOnly, isEn, ac
   return (
     <div className="w-full h-64 rounded-2xl overflow-hidden border border-[#CFE3D5] dark:border-[#2C3D32] relative bg-[#DCFCE7]/30">
       <div ref={hostRef} className="absolute inset-0" style={{ touchAction: 'none' }} />
+      {ready && !readOnly && (
+        <div data-map-tag="v2.43" className="absolute inset-0 flex items-center justify-center pointer-events-none" style={{ zIndex: 500 }}>
+          <div className="w-6 h-6 relative opacity-70">
+            <div className="absolute left-1/2 top-0 bottom-0 w-[2px] bg-[#B91C1C] -translate-x-1/2" />
+            <div className="absolute top-1/2 left-0 right-0 h-[2px] bg-[#B91C1C] -translate-y-1/2" />
+          </div>
+        </div>
+      )}
       {!ready && (
         <div className="absolute inset-0 flex items-center justify-center text-xs font-bold text-[#4B5B52]">
           {tx(isEn, 'جاري تحميل الخريطة...', 'Loading map...')}
@@ -270,6 +297,8 @@ export const StoreLocationPicker: React.FC<StoreLocationPickerProps> = ({
   };
 
   const [gpsAccuracy, setGpsAccuracy] = useState<number | null>(null);
+  const [centerTick, setCenterTick] = useState(0);
+  const firstFixTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const watchIdRef = useRef<number | null>(null);
   const watchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bestFixRef = useRef<{ lat: number; lng: number; acc: number } | null>(null);
@@ -281,6 +310,8 @@ export const StoreLocationPicker: React.FC<StoreLocationPickerProps> = ({
     watchIdRef.current = null;
     if (watchTimerRef.current) clearTimeout(watchTimerRef.current);
     watchTimerRef.current = null;
+    if (firstFixTimerRef.current) clearTimeout(firstFixTimerRef.current);
+    firstFixTimerRef.current = null;
     setLocatingGps(false);
   };
 
@@ -312,6 +343,17 @@ export const StoreLocationPicker: React.FC<StoreLocationPickerProps> = ({
       return;
     }
     setGpsErrorMsg('');
+    if (best.acc > 300) {
+      setGpsStatusMsg('');
+      setGpsErrorMsg(
+        tx(
+          isEn,
+          `الموبايل مقدرش يحدد موقعك بدقة (حوالي ${Math.round(best.acc)} متر) ومحطيناش الدبوس. حرّك الخريطة لحد ما العلامة الحمرا (+) تبقى على مطعمك واضغط «ثبّت الدبوس في المنتصف»، أو اضغط على الخريطة، أو ابحث بالاسم.`,
+          `GPS is too coarse (~${Math.round(best.acc)} m), so no pin was set. Move the map so the red + is on your restaurant and tap "Pin at map center", or tap the map, or search by name.`
+        )
+      );
+      return;
+    }
     setGpsStatusMsg(
       `${tx(isEn, 'تم تثبيت موقعك', 'Location pinned')} ✅ ${tx(isEn, 'دقة الموقع', 'Accuracy')}: ~${Math.round(best.acc)} ${tx(isEn, 'متر', 'm')} · ${describeAccuracy(best.acc)}`
     );
@@ -344,15 +386,23 @@ export const StoreLocationPicker: React.FC<StoreLocationPickerProps> = ({
       (pos) => {
         const acc = Number.isFinite(pos.coords.accuracy) ? pos.coords.accuracy : 9999;
         const best = bestFixRef.current;
+        if (!best && !firstFixTimerRef.current) {
+          // got a first signal: stop waiting for perfection after 12s
+          firstFixTimerRef.current = setTimeout(() => finishWatching('timeout'), 12000);
+        }
         if (!best || acc < best.acc) {
           bestFixRef.current = { lat: pos.coords.latitude, lng: pos.coords.longitude, acc };
           setGpsAccuracy(acc);
-          commitCoordinates(pos.coords.latitude, pos.coords.longitude, true);
+          if (acc <= 300) {
+            commitCoordinates(pos.coords.latitude, pos.coords.longitude, true);
+          } else {
+            setPanTarget({ lat: pos.coords.latitude, lng: pos.coords.longitude, tick: Date.now() });
+          }
           setGpsStatusMsg(
             `${tx(isEn, 'دقة الموقع', 'Accuracy')}: ~${Math.round(acc)} ${tx(isEn, 'متر', 'm')} · ${tx(isEn, 'بنحسّنها...', 'refining...')}`
           );
         }
-        if (acc <= 15) finishWatching('good');
+        if (acc <= 30) finishWatching('good');
       },
       (err) => {
         if (err.code === err.PERMISSION_DENIED) {
@@ -371,7 +421,7 @@ export const StoreLocationPicker: React.FC<StoreLocationPickerProps> = ({
       { enableHighAccuracy: true, timeout: 30000, maximumAge: 0 }
     );
 
-    watchTimerRef.current = setTimeout(() => finishWatching('timeout'), 60000);
+    watchTimerRef.current = setTimeout(() => finishWatching('timeout'), 20000);
   };
 
   const [searchText, setSearchText] = useState('');
@@ -490,14 +540,27 @@ export const StoreLocationPicker: React.FC<StoreLocationPickerProps> = ({
             </span>
           </button>
 
-          {locatingGps && bestFixRef.current && (
+          {locatingGps && (
             <button
               type="button"
               onClick={() => finishWatching('accepted')}
               className="sf-btn !min-h-[36px] px-2.5 text-[11px] whitespace-nowrap"
             >
               <Check className="w-3 h-3" />
-              <span>{tx(isEn, 'اقبل الموقع الحالي', 'Accept current')}</span>
+              <span>{bestFixRef.current ? tx(isEn, 'اقبل الموقع الحالي', 'Accept current') : tx(isEn, 'إيقاف', 'Stop')}</span>
+            </button>
+          )}
+          {!apiKey && (
+            <button
+              type="button"
+              onClick={() => {
+                stopWatching();
+                setCenterTick((t) => t + 1);
+              }}
+              className="sf-btn !min-h-[36px] px-2.5 text-[11px] whitespace-nowrap"
+            >
+              <MapPin className="w-3 h-3" />
+              <span>{tx(isEn, 'ثبّت الدبوس في منتصف الخريطة', 'Pin at map center')}</span>
             </button>
           )}
 
@@ -537,6 +600,7 @@ export const StoreLocationPicker: React.FC<StoreLocationPickerProps> = ({
                 if (readOnly) return;
                 const latLng = ev.detail?.latLng;
                 if (latLng && typeof latLng.lat === 'number' && typeof latLng.lng === 'number') {
+                  stopWatching();
                   setGpsErrorMsg('');
                   setGpsStatusMsg(
                     tx(
@@ -591,7 +655,9 @@ export const StoreLocationPicker: React.FC<StoreLocationPickerProps> = ({
           readOnly={readOnly}
           isEn={isEn}
           accuracy={gpsAccuracy}
+          centerTick={centerTick}
           onPick={(lat, lng) => {
+            stopWatching();
             setGpsAccuracy(null);
             setGpsErrorMsg('');
             setGpsStatusMsg(

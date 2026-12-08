@@ -10,6 +10,7 @@ export function PlatformLoader({
   return (
     <div
       dir="rtl"
+      data-gz-boot-loader="1"
       className="min-h-screen w-full flex flex-col items-center justify-center bg-[#F6FBF7] dark:bg-[#0F1712] px-6 py-10 relative overflow-hidden"
     >
       {/* Subtle ambient green glow behind the Ghazalo logo card */}

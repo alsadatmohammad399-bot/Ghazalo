@@ -334,6 +334,7 @@ export const CashierPage: React.FC<CashierPageProps> = ({
           (c) =>
             `${c.product.name}${c.note ? ` (${c.note})` : ''} × ${c.quantity} (${c.unitPrice * c.quantity})`
         ),
+        items: cartItems.map((c) => ({ productId: c.product.id, name: c.product.name, qty: c.quantity })),
         subtotal: totals.subtotal,
         discount: totals.discount,
         deliveryFee: totals.deliveryFee,

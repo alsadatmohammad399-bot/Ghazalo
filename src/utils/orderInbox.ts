@@ -1,13 +1,14 @@
 import type { Order, OrderStatus } from '../types';
-import { getStoredAuthSession } from './storeRegistry';
+import { ownerFetch } from './storeRegistry';
 
 /** Customer side: send an order made from a shared menu link to the restaurant's inbox. */
-export async function postPublicOrder(shopId: string, order: Order): Promise<boolean> {
+export async function postPublicOrder(shopId: string, order: Order, keepalive = false): Promise<boolean> {
   try {
     const r = await fetch(`/api/orders/${encodeURIComponent(shopId)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(order),
+      ...(keepalive ? { keepalive: true } : {}),
     });
     return r.ok;
   } catch {
@@ -15,44 +16,78 @@ export async function postPublicOrder(shopId: string, order: Order): Promise<boo
   }
 }
 
-function authHeaders(): Record<string, string> {
-  const { token } = getStoredAuthSession();
-  return token ? { Authorization: `Bearer ${token}` } : {};
+/** Customer side: the customer tapped the WhatsApp send button, so the order becomes a real (new) order. */
+export async function confirmOrderWhatsappSent(shopId: string, orderId: string): Promise<boolean> {
+  try {
+    const r = await fetch(`/api/orders/${encodeURIComponent(shopId)}/${encodeURIComponent(orderId)}/wa-sent`, { method: 'POST' });
+    return r.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Customer side: attach the Vodafone Cash transfer reference and/or screenshot to the held order. */
+export async function postPaymentProof(shopId: string, orderId: string, ref: string, imageB64?: string): Promise<{ ok: boolean; proof?: string }> {
+  try {
+    const r = await fetch(`/api/orders/${encodeURIComponent(shopId)}/${encodeURIComponent(orderId)}/payment-proof`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ref, contentType: 'image/jpeg', data: imageB64 || '' }),
+    });
+    if (!r.ok) return { ok: false };
+    const j = (await r.json()) as { proof?: string };
+    return { ok: true, proof: j.proof };
+  } catch {
+    return { ok: false };
+  }
 }
 
 /** Restaurant side: cheap check that only returns a counter. */
 export async function fetchOrderSeq(shopId: string): Promise<number | null> {
+  const res = await ownerFetch(`/api/orders/${encodeURIComponent(shopId)}?seqOnly=1`);
+  if (!res.ok) return null;
   try {
-    const r = await fetch(`/api/orders/${encodeURIComponent(shopId)}?seqOnly=1`, { headers: authHeaders() });
-    if (!r.ok) return null;
-    const j = (await r.json()) as { seq?: number };
+    const j = (await res.response.json()) as { seq?: number };
     return typeof j.seq === 'number' ? j.seq : null;
   } catch {
     return null;
   }
 }
 
-export async function fetchInboxOrders(shopId: string): Promise<{ orders: Order[]; seq: number } | null> {
+export async function fetchInboxOrders(
+  shopId: string
+): Promise<{ orders: Order[]; seq: number; resetAt: number } | null> {
+  const res = await ownerFetch(`/api/orders/${encodeURIComponent(shopId)}`);
+  if (!res.ok) return null;
   try {
-    const r = await fetch(`/api/orders/${encodeURIComponent(shopId)}`, { headers: authHeaders() });
-    if (!r.ok) return null;
-    const j = (await r.json()) as { orders?: Order[]; seq?: number };
-    return { orders: Array.isArray(j.orders) ? j.orders : [], seq: Number(j.seq || 0) };
+    const j = (await res.response.json()) as { orders?: Order[]; seq?: number; resetAt?: number };
+    return {
+      orders: Array.isArray(j.orders) ? j.orders : [],
+      seq: Number(j.seq || 0),
+      resetAt: Number(j.resetAt || 0),
+    };
   } catch {
     return null;
   }
 }
 
+/** Restaurant side: record a cashier (POS) sale in the server inbox so every device sees it. */
+export async function postPosOrder(shopId: string, order: Order): Promise<boolean> {
+  const res = await ownerFetch(`/api/orders/${encodeURIComponent(shopId)}/pos`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(order),
+  });
+  return res.ok;
+}
+
 export async function pushOrderStatus(shopId: string, orderId: string, status: OrderStatus): Promise<void> {
-  try {
-    await fetch(`/api/orders/${encodeURIComponent(shopId)}/${encodeURIComponent(orderId)}/status`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders() },
-      body: JSON.stringify({ status }),
-    });
-  } catch {
-    // local state already updated; next poll reconciles
-  }
+  // Local state is already updated; the next poll reconciles if this fails.
+  await ownerFetch(`/api/orders/${encodeURIComponent(shopId)}/${encodeURIComponent(orderId)}/status`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ status }),
+  });
 }
 
 // ---- Order alert sound -------------------------------------------------
@@ -134,6 +169,22 @@ if (typeof window !== 'undefined') {
 
 /** Loud, clear 3-note chime (twice) plus vibration. Safe to call anytime; silent only if the browser still blocks audio. */
 export function playOrderBeep(): void {
+  // Browsers keep audio locked until the first tap. If it is still locked, at least flash the tab title.
+  try {
+    if (!soundReady && typeof document !== 'undefined') {
+      const base = document.title;
+      const msgs = ['🔔 طلب جديد!', base];
+      let i = 0;
+      const t = window.setInterval(() => {
+        document.title = msgs[i++ % 2];
+        if (i > 20) { window.clearInterval(t); document.title = base; }
+      }, 800);
+      const stop = () => { window.clearInterval(t); document.title = base; window.removeEventListener('pointerdown', stop, true); };
+      window.addEventListener('pointerdown', stop, true);
+    }
+  } catch {
+    // best effort
+  }
   try {
     if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
       navigator.vibrate([250, 120, 250, 120, 400]);

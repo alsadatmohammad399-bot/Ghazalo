@@ -29,10 +29,12 @@ export function getAbsoluteMenuUrl(
   tableLabel?: string
 ): string {
   const slug = getStoreSlug(shopOrSlug);
-  const origin =
+  let origin =
     typeof window !== 'undefined' && window.location?.origin
       ? window.location.origin
       : '';
+  // Always hand out the clean public domain (never a preview / local host).
+  if (!origin || /localhost|127\.0\.0\.1|vercel\.app/i.test(origin)) origin = 'https://ghazalo.vercel.app';
   const baseUrl = `${origin}/menu/${slug}`;
   if (tableLabel && tableLabel.trim()) {
     return `${baseUrl}?table=${encodeURIComponent(tableLabel.trim())}`;
@@ -92,11 +94,19 @@ export async function syncPublicStoreSnapshot(
   try {
     const res = await fetch('/api/public-stores', {
       method: 'POST',
-      headers: (() => {
+      headers: await (async () => {
         const h: Record<string, string> = { 'Content-Type': 'application/json' };
         try {
-          const t = localStorage.getItem('token');
-          if (t) h.Authorization = `Bearer ${t}`;
+          // A real owner credential only (merchant token or live Firebase ID token).
+          // The stored "fb-…" session marker is not a credential and only ever got a 401.
+          let bearer = '';
+          try {
+            const { ownerCredential } = await import('./storeRegistry');
+            bearer = await ownerCredential();
+          } catch {
+            // no session available - send the request unauthenticated
+          }
+          if (bearer) h.Authorization = `Bearer ${bearer}`;
           const a = localStorage.getItem('adminToken');
           if (a) h['x-admin-token'] = a;
         } catch {
@@ -126,14 +136,17 @@ export function buildWhatsAppOrderUrl(input: {
   customerName?: string;
   customerPhone?: string;
   address?: string;
+  deliveryArea?: string;
   floor?: string;
   apartment?: string;
   tableLabel?: string;
   notes?: string;
   paymentMethod?: string;
+  paymentRef?: string;
   itemsSummary: string[];
   subtotal: number;
   deliveryFee?: number;
+  freeDeliveryApplied?: boolean;
   serviceFee?: number;
   vat?: number;
   packagingFee?: number;
@@ -158,6 +171,10 @@ export function buildWhatsAppOrderUrl(input: {
             ? 'Dine-in'
             : 'محلي';
 
+  const plusDelivery =
+    input.orderType === 'delivery' &&
+    !(input.deliveryFee && input.deliveryFee > 0) &&
+    !input.freeDeliveryApplied;
   const lines: string[] = [
     input.isEn
       ? `*New Order — ${input.shopName}*${input.orderNumber ? ` (#${input.orderNumber})` : ''}`
@@ -172,9 +189,11 @@ export function buildWhatsAppOrderUrl(input: {
           }${input.apartment ? ` - ${input.isEn ? 'Apt' : 'شقة'} ${input.apartment}` : ''}`,
         ]
       : []),
+    ...(input.deliveryArea ? [`${input.isEn ? 'Delivery area' : 'منطقة التوصيل'}: ${input.deliveryArea}`] : []),
     ...(input.paymentMethod
       ? [`${input.isEn ? 'Payment' : 'الدفع'}: ${input.paymentMethod}`]
       : []),
+    ...(input.paymentRef ? [`${input.isEn ? 'Transfer ref' : 'رقم عملية التحويل'}: ${input.paymentRef}`] : []),
     '',
     input.isEn ? '*Items:*' : '*الأصناف:*',
     ...input.itemsSummary.map((line) => `• ${line}`),
@@ -190,7 +209,9 @@ export function buildWhatsAppOrderUrl(input: {
     ...(input.packagingFee && input.packagingFee > 0
       ? [`${input.isEn ? 'Packaging' : 'التغليف'}: ${input.packagingFee}`]
       : []),
-    `*${input.isEn ? 'Grand Total' : 'الإجمالي النهائي'}: ${input.total}*`,
+    plusDelivery
+      ? `*${input.isEn ? 'Total' : 'الإجمالي'}: ${input.total} + ${input.isEn ? 'delivery' : 'التوصيل'}*`
+      : `*${input.isEn ? 'Grand Total' : 'الإجمالي النهائي'}: ${input.total}*`,
     ...(input.notes ? [`${input.isEn ? 'Notes' : 'ملاحظات'}: ${input.notes}`] : []),
   ];
 
@@ -198,12 +219,44 @@ export function buildWhatsAppOrderUrl(input: {
   return cleanPhone ? `https://wa.me/${cleanPhone}?text=${encoded}` : `https://wa.me/?text=${encoded}`;
 }
 
+const PUBSTORE_KEY = (slug: string) => `ghazalo_pubstore_v1_${slug}`;
+
+/** Last good public menu for this shop, kept on the device so a returning visitor can still
+ *  browse the menu (and build an order) when the phone has no connection. */
+function readStoredSnapshot(slug: string): { shop: Shop; products: Product[]; updatedAt?: number } | null {
+  try {
+    const raw = localStorage.getItem(PUBSTORE_KEY(slug));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { shop?: Shop; products?: Product[]; updatedAt?: number };
+    if (!parsed || !parsed.shop) return null;
+    return { shop: parsed.shop, products: Array.isArray(parsed.products) ? parsed.products : [], updatedAt: parsed.updatedAt };
+  } catch {
+    return null;
+  }
+}
+
+function storeSnapshot(slug: string, shop: Shop, products: Product[], updatedAt?: number): void {
+  try {
+    localStorage.setItem(PUBSTORE_KEY(slug), JSON.stringify({ shop, products, updatedAt, savedAt: Date.now() }));
+  } catch {
+    /* storage full or blocked: the online menu still works */
+  }
+}
+
+function dropStoredSnapshot(slug: string): void {
+  try {
+    localStorage.removeItem(PUBSTORE_KEY(slug));
+  } catch {
+    /* ignore */
+  }
+}
+
 export async function fetchPublicStoreSnapshot(
   slug: string
 ): Promise<{ shop: Shop; products: Product[]; updatedAt?: number } | null> {
   try {
     const res = await fetch(`/api/public-stores/${encodeURIComponent(slug)}`);
-    if (!res.ok) return null;
+    if (!res.ok) return readStoredSnapshot(slug);
     const data = (await res.json()) as {
       ok?: boolean;
       found?: boolean;
@@ -212,14 +265,31 @@ export async function fetchPublicStoreSnapshot(
       updatedAt?: number;
     };
     if (data.ok && data.found && data.shop) {
+      const products = Array.isArray(data.products) ? data.products : [];
+      storeSnapshot(slug, data.shop, products, typeof data.updatedAt === 'number' ? data.updatedAt : undefined);
       return {
         shop: data.shop,
-        products: Array.isArray(data.products) ? data.products : [],
+        products,
         updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : undefined,
       };
     }
+    // The server answered and the shop is gone: never serve a stale copy for a deleted shop.
+    if (data.found === false) dropStoredSnapshot(slug);
     return null;
   } catch {
-    return null;
+    // Offline or the request died: fall back to the copy saved on this device.
+    return readStoredSnapshot(slug);
+  }
+}
+
+/** True when the restaurant was permanently deleted by the platform admin (or its owner). */
+export async function isPublicStoreDeleted(slug: string): Promise<boolean> {
+  try {
+    const res = await fetch(`/api/public-stores/${encodeURIComponent(slug)}`, { cache: 'no-store' });
+    if (!res.ok) return false;
+    const data = (await res.json()) as { found?: boolean; deleted?: boolean };
+    return Boolean(data && data.found === false && data.deleted === true);
+  } catch {
+    return false;
   }
 }

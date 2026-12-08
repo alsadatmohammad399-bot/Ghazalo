@@ -12,7 +12,7 @@ export type AppView =
 
 export type OrderType = 'delivery' | 'pickup' | 'dine_in' | 'table';
 export type OrderSource = 'menu' | 'cashier';
-export type OrderStatus = 'new' | 'preparing' | 'ready' | 'held' | 'completed';
+export type OrderStatus = 'awaiting_payment' | 'awaiting_whatsapp' | 'new' | 'preparing' | 'ready' | 'held' | 'completed' | 'cancelled';
 export type SubscriptionStatus =
   | 'trial'
   | 'monthly'
@@ -27,12 +27,12 @@ export const ADMIN_PORTAL_KEY: string =
   (typeof import.meta !== 'undefined' && import.meta.env?.VITE_ADMIN_PORTAL_KEY) ||
   'ghz-991-owner';
 
-export type LayoutBaseId = 'classic' | 'modern' | 'minimal' | 'compact' | 'royal';
-export type MenuTemplateId = LayoutBaseId | 'midnight' | 'fresh' | 'street' | 'snow';
+export type LayoutBaseId = 'classic' | 'modern' | 'minimal' | 'compact' | 'royal' | 'elegant' | 'swift';
+export type MenuTemplateId = LayoutBaseId | 'midnight' | 'fresh' | 'street' | 'snow' | 'shabrawy' | 'akeel' | 'akeelcharcoal' | 'classic1' | 'saraya' | 'noir';
 export type LegacyMenuTemplateId = 'luxury' | 'magazine';
 export type ShopMenuTemplateId = MenuTemplateId | LegacyMenuTemplateId;
 
-export type MenuTemplateLayoutMode = 'grid' | 'editorial' | 'minimal' | 'dense' | 'royal';
+export type MenuTemplateLayoutMode = 'grid' | 'editorial' | 'minimal' | 'dense' | 'royal' | 'elegant';
 export type MenuTemplateDensity = 'comfortable' | 'airy' | 'clean' | 'compact';
 
 export interface MenuTemplateStyleTokens {
@@ -261,6 +261,73 @@ const BASE_TEMPLATE_CONFIGS: Record<LayoutBaseId, Omit<MenuTemplateConfig, 'layo
       cardPreviewClass: 'bg-[#0E1526] border-[#C9A35B]/40 text-[#F5F1E8]',
     },
   },
+  elegant: {
+    id: 'elegant',
+    name: 'أنيق فاخر (بدون صور)',
+    englishName: 'Elegant No-Photo',
+    tagline: 'قالب راقٍ بالعاجي والذهبي بدون صور أطباق، الأصناف والفئات جنب بعض ٢ في ٢',
+    badge: 'بدون صور',
+    layoutMode: 'elegant',
+    cardDensity: 'clean',
+    showCardImages: false,
+    showDescription: true,
+    showFavoritesButton: false,
+    showCategoryKicker: false,
+    styles: {
+      pageBackgroundClass: 'bg-[#F8F5EC] dark:bg-[#12100C]',
+      contentContainerClass: 'max-w-3xl mx-auto px-4',
+      heroShellClass:
+        'bg-[#FFFDF6] dark:bg-[#1C1913] border-[#E6DDC3] dark:border-[#3A3222] rounded-[18px]',
+      offersSectionClass:
+        'bg-[#F3ECD8]/80 dark:bg-[#1C1913]/80 border-[#E6DDC3] dark:border-[#3A3222] rounded-[18px]',
+      offersCardClass:
+        'bg-[#FFFDF6] dark:bg-[#1C1913] rounded-[14px] p-3 border border-[#E6DDC3] dark:border-[#3A3222] hover:border-[#A9813F] dark:hover:border-[#C9A35B]',
+      categoryActiveClass:
+        'bg-[#A9813F] dark:bg-[#C9A35B] text-white dark:text-[#12100C] border border-[#A9813F] dark:border-[#C9A35B]',
+      categoryIdleClass:
+        'bg-[#FFFDF6] dark:bg-[#1C1913] text-[#3D3626] dark:text-[#EDE4CE] border border-[#E6DDC3] dark:border-[#3A3222] hover:border-[#A9813F] dark:hover:border-[#C9A35B]',
+      gridContainerClass: 'grid grid-cols-2 gap-3',
+      listContainerClass: 'space-y-3',
+      cardClass:
+        'bg-[#FFFDF6] dark:bg-[#1C1913] rounded-[14px] p-3.5 border border-[#E6DDC3] dark:border-[#3A3222] hover:border-[#A9813F] dark:hover:border-[#C9A35B]',
+      cardImageBoxClass: 'hidden',
+      priceTextClass: 'text-[#A9813F] dark:text-[#C9A35B]',
+      primaryButtonClass:
+        'bg-[#A9813F] hover:bg-[#8E6A31] dark:bg-[#C9A35B] dark:hover:bg-[#DCB877] text-white dark:text-[#12100C]',
+      badgeClass: 'bg-[#F3ECD8] dark:bg-[#2E2718] text-[#A9813F] dark:text-[#C9A35B]',
+      cardPreviewClass: 'bg-[#F8F5EC] border-[#E6DDC3] text-[#3D3626]',
+    },
+  },
+  swift: {
+    id: 'swift',
+    name: 'سويفت (فاتح)',
+    englishName: 'Swift Light',
+    tagline: 'شكل تطبيق توصيل: هيدر رفيع، بانر ترحيبي فاتح، شرائح أقسام دائرية، وكروت صنفين في الصف',
+    badge: 'جديد',
+    layoutMode: 'grid',
+    cardDensity: 'comfortable',
+    showCardImages: true,
+    showDescription: true,
+    showFavoritesButton: true,
+    showCategoryKicker: false,
+    styles: {
+      pageBackgroundClass: 'bg-[#FAF7F1]',
+      contentContainerClass: 'max-w-[560px] mx-auto px-4',
+      heroShellClass: 'bg-[#FFFFFF] border-[#EFE6D6] rounded-[22px]',
+      offersSectionClass: 'bg-[#FBF3E3] border-[#EDDFC4] rounded-[22px]',
+      offersCardClass: 'bg-[#FFFFFF] rounded-[16px] p-2.5 border border-[#EFE6D6] shadow-xs hover:border-[#A9813F]',
+      categoryActiveClass: 'bg-[#A9813F] text-white border-[1.5px] border-[#A9813F]',
+      categoryIdleClass: 'bg-[#FFFFFF] text-[#1F1B14] border-[1.5px] border-[#EFE6D6]',
+      gridContainerClass: 'grid grid-cols-2 gap-2.5',
+      listContainerClass: 'space-y-3',
+      cardClass: 'bg-[#FFFFFF] rounded-[16px] p-2 border border-[#EFE6D6] shadow-xs',
+      cardImageBoxClass: 'relative h-24 rounded-[12px] bg-[#F3EDE1]',
+      priceTextClass: 'text-[#A9813F]',
+      primaryButtonClass: 'bg-[#A9813F] hover:bg-[#8E6A31] text-white',
+      badgeClass: 'bg-[#FBF3E3] text-[#8A6A1C]',
+      cardPreviewClass: 'bg-[#FAF7F1] border-[#EFE6D6] text-[#1F1B14]',
+    },
+  },
 };
 
 function withBase(id: LayoutBaseId): MenuTemplateConfig {
@@ -282,6 +349,8 @@ export const MENU_TEMPLATE_CONFIGS: Record<MenuTemplateId, MenuTemplateConfig> =
   minimal: withBase('minimal'),
   compact: withBase('compact'),
   royal: withBase('royal'),
+  elegant: withBase('elegant'),
+  swift: withBase('swift'),
   midnight: variant(
     'modern',
     {
@@ -378,32 +447,174 @@ export const MENU_TEMPLATE_CONFIGS: Record<MenuTemplateId, MenuTemplateConfig> =
       cardPreviewClass: 'bg-[#FFFFFF] border-[#E7E7E7] text-[#111111]',
     }
   ),
+  shabrawy: variant(
+    'modern',
+    {
+      id: 'shabrawy',
+      name: 'نار (أسود وبرتقالي)',
+      englishName: 'Fire',
+      tagline: 'أسود دافئ وبرتقالي ناري، شريط متحرك، عروض مرقمة بسعر مميز، تبويبات أقسام وصور كبيرة وشريط سفلي للسلة',
+      badge: 'جديد',
+    },
+    {
+      pageBackgroundClass: 'bg-[#14110E] dark:bg-[#14110E]',
+      heroShellClass: 'bg-[#211C17] dark:bg-[#211C17] border-[#2B251F] dark:border-[#2B251F] rounded-[26px]',
+      offersSectionClass: 'bg-[#211C17] dark:bg-[#211C17] border-[#2B251F] dark:border-[#2B251F] rounded-[26px]',
+      offersCardClass: 'bg-[#211C17] dark:bg-[#211C17] rounded-[22px] p-3 border border-[#2B251F] dark:border-[#2B251F] hover:border-[#FA5723]',
+      categoryActiveClass: 'bg-[#FA5723] dark:bg-[#FA5723] text-[#14110E] dark:text-[#14110E] border-[1.5px] border-[#FA5723]',
+      categoryIdleClass: 'bg-[#211C17] dark:bg-[#211C17] text-[#F6F2EC] dark:text-[#F6F2EC] border-[1.5px] border-[#2B251F] dark:border-[#2B251F]',
+      cardClass: 'bg-[#211C17] dark:bg-[#211C17] rounded-[22px] p-2.5 border border-[#2B251F] dark:border-[#2B251F] hover:border-[#FA5723]',
+      cardImageBoxClass: 'relative h-28 sm:h-32 rounded-[16px] bg-[#14110E] dark:bg-[#14110E]',
+      priceTextClass: 'text-[#FA5723] dark:text-[#FA5723]',
+      primaryButtonClass: 'bg-[#FA5723] hover:bg-[#FF6A3A] text-[#14110E]',
+      badgeClass: 'bg-[#2B251F] dark:bg-[#2B251F] text-[#FA5723] dark:text-[#FA5723]',
+      cardPreviewClass: 'bg-[#14110E] border-[#FA5723]/40 text-[#F6F2EC]',
+    }
+  ),
+  akeel: variant(
+    'classic',
+    {
+      id: 'akeel',
+      name: 'فاخر فاتح (سيد الأكيل)',
+      englishName: 'Luxe Light',
+      tagline: 'كريمي وذهبي وأحمر غامق، زرار فاتح/داكن، كروت صور مزدوجة، أحجام بسعر يتغير، شريط طلب ثابت وQR',
+      badge: 'جديد',
+    },
+    {
+      pageBackgroundClass: 'bg-[#F6EFE2] dark:bg-[#0D0D0D]',
+      heroShellClass: 'bg-[#FFFAF0] dark:bg-[#151313] border-[#E3D2AD] dark:border-[#3A2F26] rounded-[26px]',
+      offersSectionClass: 'bg-[#FFFAF0] dark:bg-[#151313] border-[#E3D2AD] dark:border-[#3A2F26] rounded-[26px]',
+      offersCardClass: 'bg-[#FFFDF8] dark:bg-[#1A1616] rounded-[22px] p-3 border border-[#E3D2AD] dark:border-[#3A2F26]',
+      categoryActiveClass: 'bg-[#A8791F] text-white border-[1.5px] border-[#A8791F]',
+      categoryIdleClass: 'bg-[#FFFAF0] dark:bg-[#151313] text-[#2A1D10] dark:text-[#F7ECDC] border-[1.5px] border-[#E3D2AD] dark:border-[#3A2F26]',
+      cardClass: 'bg-[#FFFDF8] dark:bg-[#1A1616] rounded-[16px] p-2.5 border border-[#E3D2AD] dark:border-[#3A2F26]',
+      cardImageBoxClass: 'relative h-28 sm:h-32 rounded-[16px] bg-[#F6EFE2] dark:bg-[#241C1C]',
+      priceTextClass: 'text-[#A8791F] dark:text-[#D9AC55]',
+      primaryButtonClass: 'bg-[#8F1D1D] hover:bg-[#7D1616] text-white',
+      badgeClass: 'bg-[#F1E4C6] dark:bg-[#241C1C] text-[#A8791F] dark:text-[#D9AC55]',
+      cardPreviewClass: 'bg-[#F6EFE2] border-[#A8791F]/40 text-[#2A1D10]',
+    }
+  ),
+  akeelcharcoal: variant(
+    'classic',
+    {
+      id: 'akeelcharcoal',
+      name: 'فاخر داكن (سيد الأكيل تشاركول)',
+      englishName: 'Luxe Dark (Charcoal)',
+      tagline: 'نفس منيو سيد الأكيل على خلفية فحمية داكنة بلمسة برتقالية، كروت صور مزدوجة وشريط طلب ثابت',
+      badge: 'جديد',
+    },
+    {
+      pageBackgroundClass: 'bg-[#121212] dark:bg-[#121212]',
+      heroShellClass: 'bg-[#1B1B1B] dark:bg-[#1B1B1B] border-[#2F2A26] dark:border-[#2F2A26] rounded-[26px]',
+      offersSectionClass: 'bg-[#1B1B1B] dark:bg-[#1B1B1B] border-[#2F2A26] dark:border-[#2F2A26] rounded-[26px]',
+      offersCardClass: 'bg-[#1B1B1B] dark:bg-[#1B1B1B] rounded-[22px] p-3 border border-[#2F2A26] dark:border-[#2F2A26]',
+      categoryActiveClass: 'bg-[#E06D2B] text-white border-[1.5px] border-[#E06D2B]',
+      categoryIdleClass: 'bg-[#1B1B1B] dark:bg-[#1B1B1B] text-[#F6F3EE] dark:text-[#F6F3EE] border-[1.5px] border-[#2F2A26] dark:border-[#2F2A26]',
+      cardClass: 'bg-[#1B1B1B] dark:bg-[#1B1B1B] rounded-[16px] p-2.5 border border-[#2F2A26] dark:border-[#2F2A26]',
+      cardImageBoxClass: 'relative h-28 sm:h-32 rounded-[16px] bg-[#232323] dark:bg-[#232323]',
+      priceTextClass: 'text-[#E06D2B] dark:text-[#E06D2B]',
+      primaryButtonClass: 'bg-[#E06D2B] hover:bg-[#C95A1C] text-white',
+      badgeClass: 'bg-[#2A2320] dark:bg-[#2A2320] text-[#E06D2B] dark:text-[#E06D2B]',
+      cardPreviewClass: 'bg-[#121212] border-[#E06D2B]/40 text-[#F6F3EE]',
+    }
+  ),
+  saraya: variant(
+    'modern',
+    {
+      id: 'saraya',
+      name: 'سرايا (أصفر وأحمر)',
+      englishName: 'Saraya',
+      tagline: 'هيدر أبيض وهيرو أسود بطبق دائري، شريط عروض أصفر، تبويبات أقسام وكروت صور بصندوق متداخل وشريط سلة ثابت',
+      badge: 'جديد',
+    },
+    {
+      pageBackgroundClass: 'bg-[#FFFFFF] dark:bg-[#FFFFFF]',
+      heroShellClass: 'bg-[#111111] border-[#2A2A2A] rounded-[26px]',
+      offersSectionClass: 'bg-[#FFB800] border-[#FFB800] rounded-[26px]',
+      offersCardClass: 'bg-[#111111] rounded-[16px] p-3 border border-[#111111]',
+      categoryActiveClass: 'bg-[#FFF3CD] text-[#111111] border-[1.5px] border-[#C8102E]',
+      categoryIdleClass: 'bg-[#FFFFFF] text-[#8A7A65] border-[1.5px] border-[#F0E6D6]',
+      cardClass: 'bg-[#FFFFFF] rounded-[18px] p-2.5 border border-[#F0E6D6]',
+      cardImageBoxClass: 'relative h-28 sm:h-32 rounded-[16px] bg-[#F7F3EE]',
+      priceTextClass: 'text-[#C8102E]',
+      primaryButtonClass: 'bg-[#111111] hover:bg-[#2A2A2A] text-white',
+      badgeClass: 'bg-[#FFF3CD] text-[#C8102E]',
+      cardPreviewClass: 'bg-[#FFFFFF] border-[#FFB800]/60 text-[#111111]',
+    }
+  ),
+  noir: variant(
+    'modern',
+    {
+      id: 'noir',
+      name: 'نوار ذهبي (أسود وذهبي)',
+      englishName: 'Noir Gold',
+      tagline: 'أسود فاخر بزجاج شفاف وذهبي، هيرو متحرك وكروت زجاجية وشريط سلة ذهبي',
+      badge: 'جديد',
+    },
+    {
+      pageBackgroundClass: 'bg-[#0A0A0D] dark:bg-[#0A0A0D]',
+      heroShellClass: 'bg-[#0A0A0D] border-[#D4AF37]/30 rounded-[26px]',
+      offersSectionClass: 'bg-[#15151A] border-[#D4AF37]/30 rounded-[26px]',
+      offersCardClass: 'bg-[#15151A] rounded-[16px] p-3 border border-[#D4AF37]/30',
+      categoryActiveClass: 'bg-[#D4AF37] text-[#1A1305] border-[1.5px] border-[#D4AF37]',
+      categoryIdleClass: 'bg-[#15151A] text-[#A99F88] border-[1.5px] border-[#D4AF37]/20',
+      cardClass: 'bg-[#15151A] rounded-[22px] p-2.5 border border-[#D4AF37]/20',
+      cardImageBoxClass: 'relative h-28 sm:h-32 rounded-[16px] bg-[#15151A]',
+      priceTextClass: 'text-[#F6DD8E]',
+      primaryButtonClass: 'bg-[#D4AF37] hover:bg-[#F6DD8E] text-[#1A1305]',
+      badgeClass: 'bg-[#D4AF37]/15 text-[#F6DD8E]',
+      cardPreviewClass: 'bg-[#0A0A0D] border-[#D4AF37]/60 text-[#F5EFE0]',
+    }
+  ),
+  classic1: variant(
+    'classic',
+    {
+      id: 'classic1',
+      name: 'كلاسيك (القديم)',
+      englishName: 'Classic (original)',
+      tagline: 'التصميم الكلاسيك الأصلي للمنصة',
+      badge: '',
+    },
+    {}
+  ),
 };
 
 export const MENU_TEMPLATES_LIST: MenuTemplateConfig[] = [
-  MENU_TEMPLATE_CONFIGS.classic,
+  MENU_TEMPLATE_CONFIGS.akeel,
+  MENU_TEMPLATE_CONFIGS.akeelcharcoal,
   MENU_TEMPLATE_CONFIGS.modern,
   MENU_TEMPLATE_CONFIGS.minimal,
   MENU_TEMPLATE_CONFIGS.compact,
   MENU_TEMPLATE_CONFIGS.royal,
+  MENU_TEMPLATE_CONFIGS.swift,
+  MENU_TEMPLATE_CONFIGS.elegant,
   MENU_TEMPLATE_CONFIGS.midnight,
   MENU_TEMPLATE_CONFIGS.fresh,
   MENU_TEMPLATE_CONFIGS.street,
   MENU_TEMPLATE_CONFIGS.snow,
+  MENU_TEMPLATE_CONFIGS.shabrawy,
+  MENU_TEMPLATE_CONFIGS.saraya,
+  MENU_TEMPLATE_CONFIGS.classic1,
 ];
 
 export function normalizeMenuTemplateId(id?: string | null): MenuTemplateId {
   if (id === 'modern' || id === 'luxury' || id === 'magazine') return 'modern';
-  if (id === 'midnight' || id === 'fresh' || id === 'street' || id === 'snow') return id;
+  if (id === 'charcoal' || id === 'akeel-dark' || id === 'akeeldark') return 'akeelcharcoal';
+  if (id === 'midnight' || id === 'fresh' || id === 'street' || id === 'snow' || id === 'shabrawy' || id === 'akeel' || id === 'akeelcharcoal' || id === 'classic1' || id === 'saraya' || id === 'noir') return id;
   if (id === 'minimal') return 'minimal';
   if (id === 'compact') return 'compact';
   if (id === 'royal' || id === 'zain' || id === 'bistro') return 'royal';
+  if (id === 'elegant') return 'elegant';
+  if (id === 'swift') return 'swift';
   return 'classic';
 }
 
 /** Firestore security rules only know the original template ids, so persist the layout base there. */
 export function toFirestoreTemplateId(id?: string | null): LayoutBaseId {
-  return getMenuTemplateConfig(id).layoutBase;
+  const base = getMenuTemplateConfig(id).layoutBase;
+  // Rules predate 'elegant'; persist the closest known base on the legacy Firestore path.
+  return base === 'elegant' || base === 'swift' ? 'classic' : base;
 }
 
 export function getMenuTemplateConfig(id?: string | null): MenuTemplateConfig {
@@ -484,6 +695,20 @@ export interface UserProfile {
   updatedAt?: unknown;
 }
 
+export interface ShopBranch {
+  name: string;
+  /** Phone printed on the menu next to this branch (offered as branch phone only; never replaces the ordering number). */
+  phone?: string;
+  city?: string;
+  address?: string;
+  workFrom?: string;
+  workTo?: string;
+  workDays?: string[];
+  googleMapsUrl?: string;
+  latitude?: number;
+  longitude?: number;
+}
+
 export interface Shop {
   id: string;
   ownerId: string;
@@ -493,6 +718,8 @@ export interface Shop {
   country: string;
   menuLanguage?: string;
   branchCount?: string;
+  /** Per-branch address/hours when the restaurant has أكثر من فرع. Index 0 is the main branch. */
+  branches?: ShopBranch[];
   city?: string;
   address?: string;
   workFrom?: string;
@@ -500,6 +727,8 @@ export interface Shop {
   workDays?: string[];
   themeColor?: string;
   themeMode?: 'light' | 'dark';
+  /** 'source' keeps the menu in the order the owner uploaded it (category and item order) instead of the culinary sort. */
+  menuOrderMode?: 'source';
   menuTemplate?: ShopMenuTemplateId;
   logoUrl?: string;
   showLogoOnItems?: boolean;
@@ -516,6 +745,8 @@ export interface Shop {
   googleAdsId?: string;
   googleAdsConversionLabel?: string;
   coverImage?: string;
+  /** Header photo the owner picked by hand; wins over the automatic type header. */
+  headerImage?: string;
   isOpen: boolean;
   subscriptionStatus: SubscriptionStatus;
   approvedByAdmin?: boolean;
@@ -527,6 +758,16 @@ export interface Shop {
   subscriptionExpiresAt?: number;
   // Delivery & Optional Fees Settings (All extra fees OFF by default)
   deliveryFee?: number;
+  /** Per-area delivery pricing: restaurant picks a governorate and sets a fee for each area. */
+  deliveryGovernorate?: string;
+  deliveryAreas?: Array<{ name: string; fee: number }>;
+  deliveryByArea?: boolean;
+  /** Menu orders stay 'awaiting WhatsApp' until the customer taps send. Default on when a WhatsApp number exists. */
+  requireWhatsappConfirm?: boolean;
+  /** True only when the owner explicitly turned WhatsApp confirmation off. Default is on. */
+  waConfirmOptOut?: boolean;
+  /** Restaurant's Vodafone Cash number shown to customers who pick Vodafone Cash. */
+  vodafoneCashNumber?: string;
   freeDelivery?: boolean;
   freeDeliveryMinOrder?: number;
   deliveryTime?: string;
@@ -571,6 +812,8 @@ export interface Product {
   variants?: string[];
   sortOrder?: number;
   isOffer?: boolean;
+  /** Owner-verified menu: never fill this item with an automatic photo. */
+  noAutoPhoto?: boolean;
   originalPrice?: number;
   offerLabel?: string;
   createdAt?: unknown;
@@ -585,14 +828,24 @@ export interface ShopTable {
   createdAt?: unknown;
 }
 
+export interface OrderLine {
+  productId?: string;
+  name: string;
+  qty: number;
+}
+
 export interface Order {
   id: string;
+  deliveryArea?: string;
   orderNumber: string;
   shopId: string;
   shopOwnerId: string;
   source: OrderSource;
   orderType: OrderType;
   status: OrderStatus;
+  /** Vodafone Cash: transfer reference typed by the customer and/or a screenshot of the transfer. */
+  paymentRef?: string;
+  paymentProofUrl?: string;
   paymentMethod: string;
   customerName?: string;
   customerPhone?: string;
@@ -604,6 +857,8 @@ export interface Order {
   notes?: string;
   itemsCount: number;
   itemSummary?: string[];
+  /** Structured cart lines (productId/name/qty) for inventory deduction. */
+  items?: OrderLine[];
   subtotal: number;
   discount?: number;
   deliveryFee?: number;

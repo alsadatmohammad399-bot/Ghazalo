@@ -23,17 +23,22 @@ export const OrdersPage: React.FC<OrdersPageProps> = ({
 }) => {
   const { isEn } = useUiLang();
   const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'new' | 'preparing' | 'ready'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'awaiting_payment' | 'awaiting_whatsapp' | 'new' | 'preparing' | 'ready' | 'cancelled'>('all');
   const [sourceFilter, setSourceFilter] = useState<'all' | 'cashier' | 'menu'>('all');
   const [typeFilter, setTypeFilter] = useState<'all' | 'delivery' | 'pickup' | 'dine_in' | 'table'>('all');
   const [previewOrder, setPreviewOrder] = useState<Order | null>(null);
+  // Two-step cancel: first tap asks, second tap (on the same order) really cancels.
+  const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
 
   const statusLabels: Record<OrderStatus, string> = {
+    awaiting_payment: tx(isEn, 'في انتظار الدفع', 'Awaiting payment'),
+    awaiting_whatsapp: tx(isEn, 'في انتظار واتساب', 'Awaiting WhatsApp'),
     new: tx(isEn, 'جديد', 'New'),
     preparing: tx(isEn, 'قيد التحضير', 'Preparing'),
     ready: tx(isEn, 'جاهز', 'Ready'),
     held: tx(isEn, 'معلق', 'Held'),
     completed: tx(isEn, 'مكتمل', 'Completed'),
+    cancelled: tx(isEn, 'ملغي', 'Cancelled'),
   };
 
   const typeLabels: Record<string, string> = {
@@ -60,11 +65,14 @@ export const OrdersPage: React.FC<OrdersPageProps> = ({
 
   const handleAdvanceStatus = async (order: Order) => {
     const nextMap: Record<OrderStatus, OrderStatus | null> = {
+      awaiting_payment: 'new',
+      awaiting_whatsapp: 'new',
       new: 'preparing',
       preparing: 'ready',
       ready: 'completed',
       held: 'preparing',
       completed: null,
+      cancelled: null,
     };
     const next = nextMap[order.status];
     if (!next) return;
@@ -73,6 +81,23 @@ export const OrdersPage: React.FC<OrdersPageProps> = ({
     }
     try {
       await updateOrderStatus(shop.id, order.id, next);
+    } catch {
+      // ignore if demo/local-only order
+    }
+  };
+
+  const handleCancelOrder = async (order: Order) => {
+    if (order.status === 'cancelled' || order.status === 'completed') return;
+    if (confirmCancelId !== order.id) {
+      setConfirmCancelId(order.id);
+      return;
+    }
+    setConfirmCancelId(null);
+    if (onOrderStatusUpdated) {
+      onOrderStatusUpdated(order.id, 'cancelled');
+    }
+    try {
+      await updateOrderStatus(shop.id, order.id, 'cancelled');
     } catch {
       // ignore if demo/local-only order
     }
@@ -121,6 +146,7 @@ export const OrdersPage: React.FC<OrdersPageProps> = ({
               'Order #, customer name, or phone number'
             )}
             className={`sf-inp ${isEn ? 'pl-11 pr-4' : 'pr-11 pl-4'}`}
+            style={isEn ? { paddingLeft: 44 } : { paddingRight: 44 }}
           />
         </div>
 
@@ -129,9 +155,12 @@ export const OrdersPage: React.FC<OrdersPageProps> = ({
           <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
             {[
               { id: 'all', label: tx(isEn, 'الكل', 'All') },
+              { id: 'awaiting_payment', label: tx(isEn, 'في انتظار الدفع', 'Awaiting payment') },
+              { id: 'awaiting_whatsapp', label: tx(isEn, 'في انتظار واتساب', 'Awaiting WhatsApp') },
               { id: 'new', label: tx(isEn, 'جديد', 'New') },
               { id: 'preparing', label: tx(isEn, 'قيد التحضير', 'Preparing') },
               { id: 'ready', label: tx(isEn, 'جاهز', 'Ready') },
+              { id: 'cancelled', label: tx(isEn, 'ملغي', 'Cancelled') },
             ].map((st) => (
               <button
                 key={st.id}
@@ -201,7 +230,7 @@ export const OrdersPage: React.FC<OrdersPageProps> = ({
         ) : (
           <div className="space-y-3">
             {filtered.map((ord) => (
-              <div key={ord.id} className="sf-card space-y-2.5">
+              <div key={ord.id} className={`sf-card space-y-2.5${ord.status === 'cancelled' ? ' opacity-70' : ''}`}>
                 <div className="flex items-center justify-between gap-2">
                   <div className="font-extrabold text-base text-[#14201A] dark:text-[#E8F2EB] tabular-nums">
                     #{dailyOrderNumber(ord, orders)} <span className="text-xs font-bold opacity-60">({ord.orderNumber})</span> ·{' '}
@@ -209,10 +238,31 @@ export const OrdersPage: React.FC<OrdersPageProps> = ({
                       ? tx(isEn, 'الكاشير', 'Cashier')
                       : tx(isEn, 'المنيو', 'Menu')}
                   </div>
-                  <span className="px-2.5 py-1 rounded-full bg-[#DCFCE7] dark:bg-[#173323] text-[#14532D] dark:text-[#BBF7D0] text-xs font-extrabold">
+                  <span className={`px-2.5 py-1 rounded-full text-xs font-extrabold ${ord.status === 'cancelled' ? 'bg-[#F1F5F9] text-[#475569] border border-[#CBD5E1]' : ord.status === 'awaiting_whatsapp' || ord.status === 'awaiting_payment' ? 'bg-[#FEF3C7] text-[#92400E] border border-[#FCD34D]' : 'bg-[#DCFCE7] dark:bg-[#173323] text-[#14532D] dark:text-[#BBF7D0]'}`}>
                     {statusLabels[ord.status]}
                   </span>
                 </div>
+
+                {(ord.status === 'awaiting_payment' || ord.paymentRef || ord.paymentProofUrl) && /فودافون|vodafone/i.test(ord.paymentMethod || '') && (
+                  <div className="rounded-2xl border border-[#FCD34D] bg-[#FFFBEB] dark:bg-[#2A2410] p-3 space-y-2 text-xs font-bold">
+                    <div className="font-black text-[#92400E]">
+                      {ord.status === 'awaiting_payment'
+                        ? tx(isEn, `فودافون كاش: تأكد إن ${ord.total} جنيه وصلوا قبل التأكيد`, `Vodafone Cash: confirm ${ord.total} EGP arrived before confirming`)
+                        : tx(isEn, 'فودافون كاش', 'Vodafone Cash')}
+                    </div>
+                    <div>
+                      {tx(isEn, 'رقم عملية التحويل:', 'Transfer ref:')}{' '}
+                      <span className="tabular-nums">{ord.paymentRef || tx(isEn, 'لم يكتب العميل رقم', 'not provided')}</span>
+                    </div>
+                    {ord.paymentProofUrl ? (
+                      <a href={ord.paymentProofUrl} target="_blank" rel="noreferrer" className="block">
+                        <img src={ord.paymentProofUrl} alt="payment proof" className="max-h-48 rounded-xl border border-[#FCD34D]" />
+                      </a>
+                    ) : (
+                      <div className="opacity-70">{tx(isEn, 'لا توجد صورة تحويل', 'No screenshot attached')}</div>
+                    )}
+                  </div>
+                )}
 
                 <div className="flex items-center gap-2 flex-wrap">
                   <span
@@ -254,15 +304,27 @@ export const OrdersPage: React.FC<OrdersPageProps> = ({
                           {ord.floor ? ` - ${tx(isEn, 'دور', 'Fl')} ${ord.floor}` : ''}
                           {ord.apartment ? ` - ${tx(isEn, 'شقة', 'Apt')} ${ord.apartment}` : ''}
                         </span>
+                        {ord.deliveryArea && <span className="text-xs opacity-80">· {tx(isEn, 'توصيل', 'Delivery')}: {Number(ord.deliveryFee) > 0 ? `${ord.deliveryFee} ${tx(isEn, 'جنيه', 'EGP')}` : tx(isEn, 'مجاناً', 'Free')}</span>}
                       </div>
                     )}
                   </div>
                 )}
 
-                {ord.notes && (
+                {(() => {
+                  const bm = String(ord.notes || '').match(/الفرع: ([^|]+)/);
+                  return bm ? (
+                    <div data-testid="order-branch" className="inline-flex items-center gap-1.5 text-sm font-black text-[#14532D] bg-[#DCFCE7] border border-[#86EFAC] rounded-xl px-3 py-1.5">
+                      <MapPin className="w-4 h-4 shrink-0" />
+                      {tx(isEn, 'الفرع: ', 'Branch: ')}
+                      {bm[1].trim()}
+                    </div>
+                  ) : null;
+                })()}
+
+                {ord.notes && String(ord.notes).replace(/الفرع: [^|]+\|?\s*/, '').trim() && (
                   <div className="text-xs font-bold text-[#92400E] bg-[#FFFBEB] rounded-lg px-2.5 py-1.5">
                     {tx(isEn, 'ملاحظات: ', 'Notes: ')}
-                    {ord.notes}
+                    {String(ord.notes).replace(/الفرع: [^|]+\|?\s*/, '').trim()}
                   </div>
                 )}
 
@@ -285,13 +347,48 @@ export const OrdersPage: React.FC<OrdersPageProps> = ({
                       <Receipt className="w-3.5 h-3.5 text-[#15803D]" />
                       {tx(isEn, 'فاتورة / طباعة', 'Receipt / Print')}
                     </button>
-                    {ord.status !== 'completed' && (
+                    {ord.status !== 'completed' && ord.status !== 'cancelled' && confirmCancelId !== ord.id && (
+                      <button
+                        type="button"
+                        onClick={() => void handleCancelOrder(ord)}
+                        className="sf-btn min-h-[40px] text-xs px-3 text-[#B91C1C] border-[#FCA5A5]"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                        {tx(isEn, 'إلغاء الطلب', 'Cancel order')}
+                      </button>
+                    )}
+                    {confirmCancelId === ord.id && (
+                      <span className="flex w-full flex-wrap items-center gap-2 rounded-xl border border-[#FCA5A5] bg-[#FEF2F2] px-2.5 py-2">
+                        <span className="flex-1 min-w-[140px] text-xs font-extrabold leading-relaxed text-[#991B1B]">
+                          {tx(isEn, 'متأكد؟ الطلب هيتشال من الحية', 'Sure? It leaves the live list')}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleCancelOrder(ord)}
+                          className="min-h-[36px] rounded-lg bg-[#B91C1C] px-3 text-xs font-extrabold text-white"
+                        >
+                          {tx(isEn, 'أيوة، الغيه', 'Yes, cancel')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmCancelId(null)}
+                          className="min-h-[36px] rounded-lg border border-[#CBD5E1] px-3 text-xs font-extrabold text-[#334155]"
+                        >
+                          {tx(isEn, 'رجوع', 'Back')}
+                        </button>
+                      </span>
+                    )}
+                    {ord.status !== 'completed' && ord.status !== 'cancelled' && confirmCancelId !== ord.id && (
                       <button
                         type="button"
                         onClick={() => void handleAdvanceStatus(ord)}
                         className="sf-btn-mint min-h-[40px] text-xs px-4"
                       >
-                        {ord.status === 'new'
+                        {ord.status === 'awaiting_payment'
+                          ? tx(isEn, 'تأكيد الطلب (وصلتني الفلوس)', 'Confirm (money received)')
+                          : ord.status === 'awaiting_whatsapp'
+                          ? tx(isEn, 'تأكيد الطلب (وصلني واتساب)', 'Confirm (got WhatsApp)')
+                          : ord.status === 'new'
                           ? tx(isEn, 'تحويل إلى قيد التحضير', 'Start Preparing')
                           : ord.status === 'preparing'
                             ? tx(isEn, 'تحويل إلى جاهز', 'Mark Ready')

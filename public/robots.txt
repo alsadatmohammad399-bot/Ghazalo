@@ -1,0 +1,7 @@
+User-agent: *
+Allow: /
+Disallow: /dashboard
+Disallow: /admin
+Disallow: /cashier
+
+Sitemap: https://ghazalo.vercel.app/sitemap.xml

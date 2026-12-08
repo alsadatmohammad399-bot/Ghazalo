@@ -21,6 +21,12 @@ export const STUDIO_FOOD_ASSETS = {
 export function resolveDishPhotoClient(name: string, category = ''): string {
   const txt = `${name} ${category}`.toLowerCase();
 
+  // Platters / trays / combos: no single-dish studio photo is ever right. Leave them
+  // photoless so the owner uploads the real tray photo (no photo beats a wrong one).
+  if (/صينية|صواني|بوكس|كومبو|باقة|وجبة مشتركة|تشكيلة|مشكل|platter|combo|box meal|family meal/i.test(txt)) {
+    return '';
+  }
+
   // Services / Home maintenance
   if (/تكييف|سباكة|تنظيف|صيانة|كهرباء|نجارة|خدم|repair|clean|plumb|ac/.test(txt)) {
     return STUDIO_FOOD_ASSETS.homeRepair;

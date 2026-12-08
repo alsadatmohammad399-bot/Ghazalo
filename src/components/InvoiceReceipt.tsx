@@ -147,7 +147,11 @@ export const InvoiceReceipt: React.FC<InvoiceReceiptProps> = ({
   const menuUrl = getAbsoluteMenuUrl(shop);
   const d = new Date(data.createdAt || Date.now());
   const dateStr = d.toLocaleDateString('en-CA').replace(/-/g, '/');
-  const timeStr = d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
+  const timeStr = d.toLocaleTimeString(isEn ? 'en-US' : 'ar-EG', {
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  });
 
   const isDelivery = data.orderType === 'delivery';
   const isPickup = data.orderType === 'pickup';

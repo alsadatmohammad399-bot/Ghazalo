@@ -1,5 +1,5 @@
 import { getApp, getApps, initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import { browserLocalPersistence, getAuth, GoogleAuthProvider, setPersistence } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
@@ -21,6 +21,9 @@ const app = getApps().length ? getApp() : initializeApp(resolvedFirebaseConfig);
 export const db = getFirestore(app, resolvedFirebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 auth.languageCode = 'ar';
+// Keep the owner signed in across reloads and tab restarts. Chrome on Android evicts session
+// storage freely; local persistence survives a closed tab and a browser restart.
+void setPersistence(auth, browserLocalPersistence).catch(() => undefined);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.addScope('email');
 googleProvider.addScope('profile');

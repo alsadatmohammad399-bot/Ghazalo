@@ -20,6 +20,7 @@ import {
   type QueuedMenuFile,
 } from '../utils/menuFilePrep';
 import type { ExtractedMenuItem } from '../types';
+import { cleanDetectedBranches, type DetectedBranch } from '../utils/branchDetect';
 
 interface MultiMenuUploaderProps {
   businessName: string;
@@ -29,6 +30,8 @@ interface MultiMenuUploaderProps {
   compact?: boolean;
   onExtractedChunk: (items: ExtractedMenuItem[], categories: string[]) => Promise<void> | void;
   onBusyChange?: (busy: boolean) => void;
+  /** Branch address(es) printed on the menu. Returns how many branches were actually added. */
+  onBranchesDetected?: (branches: DetectedBranch[]) => Promise<number | void> | number | void;
 }
 
 const CONCURRENCY = 3;
@@ -55,7 +58,9 @@ export const MultiMenuUploader: React.FC<MultiMenuUploaderProps> = ({
   compact = false,
   onExtractedChunk,
   onBusyChange,
+  onBranchesDetected,
 }) => {
+  const branchesAddedRef = useRef(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const [files, setFiles] = useState<QueuedMenuFile[]>([]);
@@ -69,6 +74,7 @@ export const MultiMenuUploader: React.FC<MultiMenuUploaderProps> = ({
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [previewModalFile, setPreviewModalFile] = useState<QueuedMenuFile | null>(null);
+  const [withPhotos, setWithPhotos] = useState(true);
 
   const isBusy = preparingFiles || processing;
 
@@ -82,6 +88,7 @@ export const MultiMenuUploader: React.FC<MultiMenuUploaderProps> = ({
       files: [fileItem.payload],
       businessName: businessName || 'متجري',
       language,
+      withPhotos,
     });
 
     const postWithTimeout = async () => {
@@ -139,6 +146,7 @@ export const MultiMenuUploader: React.FC<MultiMenuUploaderProps> = ({
     let data: {
       categories?: string[];
       items?: ExtractedMenuItem[];
+      branches?: unknown;
       error?: string;
     } = {};
     try {
@@ -173,6 +181,7 @@ export const MultiMenuUploader: React.FC<MultiMenuUploaderProps> = ({
     return {
       items: data.items || [],
       categories: data.categories || [],
+      branches: cleanDetectedBranches(data.branches),
     };
   };
 
@@ -195,6 +204,7 @@ export const MultiMenuUploader: React.FC<MultiMenuUploaderProps> = ({
 
     let totalExtracted = 0;
     let failedCount = 0;
+    branchesAddedRef.current = 0;
 
     try {
       for (let i = 0; i < actionable.length; i += CONCURRENCY) {
@@ -221,7 +231,7 @@ export const MultiMenuUploader: React.FC<MultiMenuUploaderProps> = ({
           wave.map(async (fileItem, waveOffset) => {
             const pageNum = i + waveOffset + 1;
             try {
-              const { items, categories } = await extractSinglePage(
+              const { items, categories, branches } = await extractSinglePage(
                 fileItem,
                 pageNum,
                 actionable.length
@@ -229,6 +239,14 @@ export const MultiMenuUploader: React.FC<MultiMenuUploaderProps> = ({
               totalExtracted += items.length;
               if (items.length > 0 || categories.length > 0) {
                 await onExtractedChunk(items, categories);
+              }
+              if (branches.length > 0 && onBranchesDetected) {
+                try {
+                  const added = await onBranchesDetected(branches);
+                  if (typeof added === 'number') branchesAddedRef.current += added;
+                } catch {
+                  // branch detection is a bonus; never fail the menu import
+                }
               }
               setFiles((prev) =>
                 prev.map((f) =>
@@ -264,10 +282,16 @@ export const MultiMenuUploader: React.FC<MultiMenuUploaderProps> = ({
 
       setStageIndex(3);
       if (totalExtracted > 0) {
+        const nb = branchesAddedRef.current;
         setSuccessMsg(
-          isEn
+          (isEn
             ? `Extracted ${totalExtracted} items from ${actionable.length - failedCount} page(s) successfully.`
-            : `تم استخراج ${totalExtracted} صنف بنجاح من ${actionable.length - failedCount} صفحة.`
+            : `تم استخراج ${totalExtracted} صنف بنجاح من ${actionable.length - failedCount} صفحة.`) +
+            (nb > 0
+              ? isEn
+                ? ` Added ${nb} branch(es) from the address on the menu.`
+                : ` واتضاف ${nb} فرع تلقائياً من العنوان المطبوع في المنيو.`
+              : '')
         );
       } else if (failedCount === 0) {
         setErrorMsg(
@@ -490,6 +514,20 @@ export const MultiMenuUploader: React.FC<MultiMenuUploaderProps> = ({
               {isEn ? 'Multi-page batch supported' : 'يدعم رفع عدة صفحات متتالية بدون حد'}
             </span>
           </div>
+
+          <label className="flex items-center justify-center sm:justify-start gap-2 pt-1 text-[11px] font-bold text-[#4B5B52] dark:text-[#A3B5AA] cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={withPhotos}
+              onChange={(e) => setWithPhotos(e.target.checked)}
+              className="w-4 h-4 accent-[#15803D]"
+            />
+            <span>
+              {isEn
+                ? 'Add a realistic AI photo to each dish (free)'
+                : 'إضافة صورة واقعية بالذكاء الاصطناعي لكل صنف (مجاني)'}
+            </span>
+          </label>
         </div>
       </div>
 

@@ -19,10 +19,10 @@ import {
   subscribeToShop,
   subscribeToTables,
 } from './services/firestoreService';
-import { ExplorePage } from './pages/ExplorePage';
+const ExplorePage = React.lazy(() => import('./pages/ExplorePage').then((m) => ({ default: m.ExplorePage })));
 import { getShopAccessState } from './utils/calculations';
 import { OrderSoundBadge } from './components/OrderSoundBadge';
-import { fetchInboxOrders, fetchOrderSeq, playOrderBeep, pushOrderStatus } from './utils/orderInbox';
+import { fetchInboxOrders, fetchOrderSeq, playOrderBeep, postPosOrder, pushOrderStatus } from './utils/orderInbox';
 import { getShopDisplayName, tx, useUiLang } from './utils/uiLang';
 import { isUserActivated } from './utils/authHelpers';
 import {
@@ -37,6 +37,10 @@ import {
   safeJsonParse,
   savePlatformSettingsLocal,
   setAuthSessionStorage,
+  storedOwnerTokenForShop,
+  mintOwnerToken,
+  revokeOwnerTokens,
+  forgetOwnerToken,
   shopToDemoRecord,
   upsertLocalRestaurant,
 } from './utils/storeRegistry';
@@ -49,19 +53,22 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 import { PlatformLoader } from './components/PlatformLoader';
 import { LandingPage } from './pages/LandingPage';
 import { AuthPage } from './pages/AuthPage';
-import { OnboardingPage } from './pages/OnboardingPage';
-import { DashboardPage } from './pages/DashboardPage';
+const OnboardingPage = React.lazy(() => import('./pages/OnboardingPage').then((m) => ({ default: m.OnboardingPage })));
+const DashboardPage = React.lazy(() => import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage })));
 import { StorefrontPage } from './pages/StorefrontPage';
-import { CashierPage } from './pages/CashierPage';
-import { CashierLinkPage } from './pages/CashierLinkPage';
-import { OrdersPage } from './pages/OrdersPage';
-import { ShareQrPage } from './pages/ShareQrPage';
-import { AdminPage } from './pages/AdminPage';
+const CashierPage = React.lazy(() => import('./pages/CashierPage').then((m) => ({ default: m.CashierPage })));
+const CashierLinkPage = React.lazy(() => import('./pages/CashierLinkPage').then((m) => ({ default: m.CashierLinkPage })));
+const OrdersPage = React.lazy(() => import('./pages/OrdersPage').then((m) => ({ default: m.OrdersPage })));
+const ShareQrPage = React.lazy(() => import('./pages/ShareQrPage').then((m) => ({ default: m.ShareQrPage })));
+const LandingLuxe = React.lazy(() => import('./pages/LandingLuxe').then((m) => ({ default: m.LandingLuxe })));
+const LuxeSkin = React.lazy(() => import('./components/LuxeSkin'));
+const AdminPage = React.lazy(() => import('./pages/AdminPage').then((m) => ({ default: m.AdminPage })));
 import { MenuPage } from './pages/MenuPage';
 import {
   ADMIN_PORTAL_KEY,
   SUBSCRIPTION_PRICING,
   SUPPORT_CONTACT,
+  normalizeStoreSlug,
   type AppView,
   type DemoProject,
   type DemoRestaurantRecord,
@@ -70,6 +77,7 @@ import {
   type Shop,
   type ShopTable,
 } from './types';
+import { clearLocalInventories } from './utils/inventory';
 
 function loadLocalOrders(shopId: string): Order[] {
   try {
@@ -176,7 +184,18 @@ function AppShell({
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [authSyncTick, setAuthSyncTick] = useState(0);
   const [authReady, setAuthReady] = useState(false);
-  const [bootSplash, setBootSplash] = useState(() => !parseRouteTarget().shopTarget);
+  // Fast path: an owner device opening /dashboard/<slug> with a cached local copy of the shop skips every splash.
+  const fastOwnerRef = useRef<boolean>(
+    (() => {
+      try {
+        const t = parseRouteTarget().dashboardTarget;
+        return Boolean(t && getStoredAuthSession().token && findLocalRestaurantBySlugOrShopId(t));
+      } catch {
+        return false;
+      }
+    })()
+  );
+  const [bootSplash, setBootSplash] = useState(() => !parseRouteTarget().shopTarget && !fastOwnerRef.current);
 
   const replacePathSafely = useCallback(
     (nextPath: string) => {
@@ -211,6 +230,19 @@ function AppShell({
     }, 1200);
     return () => window.clearTimeout(timer);
   }, [bootSplash]);
+
+  // Safety net: the splash gate also waits on Firebase auth + shop hydration. If that
+  // never settles (offline phone, blocked request, hung SDK) the visitor would sit on the
+  // loading screen forever, so give up waiting after 8s and render the app with whatever
+  // local state we have. The auth listener still lands later and corrects the view.
+  useEffect(() => {
+    if (authReady) return;
+    const timer = window.setTimeout(() => {
+      setAuthReady(true);
+      setBootSplash(false);
+    }, 8000);
+    return () => window.clearTimeout(timer);
+  }, [authReady]);
 
   const [signupMeta, setSignupMeta] = useState<{
     fullName: string;
@@ -272,7 +304,9 @@ function AppShell({
         setShopTables(loadLocalTables(localRec.shopId));
         if (targetView) setView(targetView);
 
-        if (initialProducts.length === 0 && localRec.shopId.startsWith('shop-')) {
+        // Refetch when the cached record has no products, whatever the shop id shape:
+        // server-owned shops (non 'shop-' ids) also live behind the public snapshot.
+        if (initialProducts.length === 0) {
           void (async () => {
             try {
               const [fsProds, snap] = await Promise.all([
@@ -297,7 +331,9 @@ function AppShell({
         return true;
       }
 
-      const remoteShop = await findShopBySlugOrId(slugOrId);
+      // Firestore can be slow or fail outright on a cold start; never let that block hydration,
+      // the public snapshot path below covers server-owned shops.
+      const remoteShop = await findShopBySlugOrId(slugOrId).catch(() => null);
       if (remoteShop) {
         setActiveShopId(remoteShop.id);
         setActiveShop(remoteShop);
@@ -312,6 +348,27 @@ function AppShell({
         upsertLocalRestaurant(shopToDemoRecord(remoteShop, { products: resolvedProds }));
         if (targetView) setView(targetView);
         return true;
+      }
+
+      // Server-owned shop on a device that has no local copy: hydrate from the public snapshot
+      // (only when this device holds a merchant session).
+      if (getStoredAuthSession().token) {
+        try {
+          const snapOnly = await fetchPublicStoreSnapshot(slugOrId);
+          if (snapOnly && snapOnly.shop) {
+            const snapProds = snapOnly.products || [];
+            setActiveShopId(snapOnly.shop.id);
+            setActiveShop(snapOnly.shop);
+            setShopProducts(snapProds);
+            setShopOrders(loadLocalOrders(snapOnly.shop.id));
+            setShopTables(loadLocalTables(snapOnly.shop.id));
+            upsertLocalRestaurant(shopToDemoRecord(snapOnly.shop, { products: snapProds }));
+            if (targetView) setView(targetView);
+            return true;
+          }
+        } catch {
+          // fall through
+        }
       }
 
       return false;
@@ -347,6 +404,24 @@ function AppShell({
         const storedSession = getStoredAuthSession();
         if (storedSession.token) {
           void hydrateStoreSession(dashboardTarget, null, 'dashboard');
+          // Background refresh: only adopt the server copy when it is newer than the cached one.
+          void (async () => {
+            try {
+              const loc = findLocalRestaurantBySlugOrShopId(dashboardTarget);
+              const snap = await fetchPublicStoreSnapshot(dashboardTarget);
+              const snapProds = snap?.products || [];
+              // Adopt the server copy when it is newer, or whenever the cached copy has no
+              // products at all (a stale empty record must never hide the live menu).
+              const adoptForEmpty = (loc?.products || []).length === 0 && snapProds.length > 0;
+              if (loc && snap?.shop && snapProds.length > 0 && (adoptForEmpty || (snap.updatedAt || 0) > (loc.updatedAt || 0))) {
+                setActiveShop(snap.shop);
+                setShopProducts(snap.products || []);
+                upsertLocalRestaurant(shopToDemoRecord(snap.shop, { ...loc, products: snap.products || [] }));
+              }
+            } catch {
+              // keep cached copy
+            }
+          })();
         } else {
           try {
             localStorage.setItem('lastStore', dashboardTarget);
@@ -530,15 +605,43 @@ function AppShell({
       if (user && isUserActivated(user)) {
         try {
           const shops = await getOwnerShops(user.uid);
-          if (shops.length > 0) {
-            const firstShop = shops[0];
+          // The shop named in the URL wins over "this account's first shop". An owner who has more
+          // than one shop (or who opens a shop that lives in the server registry) must be able to
+          // open the one they asked for instead of being pulled back to their first shop.
+          const wantedRaw = (dashboardTarget || '').trim();
+          const wantedSlug = wantedRaw ? normalizeStoreSlug(wantedRaw) || wantedRaw : '';
+          const urlShop =
+            wantedRaw && shops.length > 0
+              ? shops.find(
+                  (s) =>
+                    s.id === wantedRaw ||
+                    s.id === wantedSlug ||
+                    normalizeStoreSlug(s.storeSlug || '') === wantedSlug
+                ) || null
+              : null;
+          const urlHydrated =
+            wantedRaw && !urlShop
+              ? await hydrateStoreSession(
+                  wantedRaw,
+                  null,
+                  shortcutMode === 'cashier' ? 'cashier' : 'dashboard'
+                )
+              : false;
+          const shopsToOpen = urlShop ? [urlShop, ...shops.filter((s) => s !== urlShop)] : shops;
+          if (urlHydrated) {
+            // The shop in the URL is open (a server shop this account holds the owner token for).
+          } else if (shopsToOpen.length > 0) {
+            const firstShop = shopsToOpen[0];
             const firstSlug = firstShop.storeSlug || firstShop.id;
             setActiveShopId(firstShop.id);
             setActiveShop(firstShop);
             upsertLocalRestaurant(
               shopToDemoRecord(firstShop, { email: user.email || '' })
             );
-            setAuthSessionStorage(firstSlug, `fb-${user.uid}`);
+            // Mint a durable owner token so inventory/orders keep working after the Firebase
+            // session is gone (tab closed, Android Chrome dropping it). Falls back to the marker.
+            const durable = await mintOwnerToken(firstShop.id, firstSlug);
+            if (!durable) setAuthSessionStorage(firstSlug, `fb-${user.uid}`);
             if (!isSpecialRoute && !authRoute && !isRootHome) {
               const modeTarget = shortcutMode || pendingShortcutMode;
               setView(modeTarget === 'cashier' ? 'cashier' : 'dashboard');
@@ -548,7 +651,38 @@ function AppShell({
               if (pendingShortcutMode) setPendingShortcutMode(null);
             }
           } else if (!isSpecialRoute && !isRootHome) {
-            if (authRoute || window.location.pathname === '/onboarding') {
+            // No Firestore shop: the restaurant may live only in the server store (created through the
+            // local fallback). Look it up by this account before showing the signup wizard.
+            let recovered = false;
+            try {
+              const idToken = await user.getIdToken();
+              const r = await fetch('/api/my-shops', { headers: { Authorization: `Bearer ${idToken}` } });
+              const d = (await r.json().catch(() => null)) as {
+                ok?: boolean;
+                shops?: Array<{ shop: Shop; products: Product[] }>;
+              } | null;
+              const hit = d?.ok && d.shops && d.shops.length > 0 ? d.shops[0] : null;
+              if (hit?.shop) {
+                const slug = hit.shop.storeSlug || hit.shop.id;
+                setActiveShopId(hit.shop.id);
+                setActiveShop(hit.shop);
+                setShopProducts(hit.products || []);
+                upsertLocalRestaurant(shopToDemoRecord(hit.shop, { email: user.email || '' }, hit.products || []));
+                const durableHit = await mintOwnerToken(hit.shop.id, slug);
+                if (!durableHit) setAuthSessionStorage(slug, `fb-${user.uid}`);
+                const modeTarget = shortcutMode || pendingShortcutMode;
+                setView(modeTarget === 'cashier' ? 'cashier' : 'dashboard');
+                if (modeTarget !== 'cashier') replacePathSafely(`/dashboard/${slug}`);
+                recovered = true;
+              }
+            } catch {
+              // fall through to the normal flow
+            }
+            if (recovered) {
+              // done: the owner's existing restaurant is open
+            } else if (authRoute === 'login') {
+              // stay on the login form (server-owned shops log in with name + password)
+            } else if (authRoute || window.location.pathname === '/onboarding') {
               const pending = loadPendingSignupMeta();
               if (pending) {
                 setSignupMeta((prev) => (prev.contact ? prev : pending));
@@ -566,12 +700,16 @@ function AppShell({
         if (storedSession.token && targetSlug) {
           const modeTarget = shortcutMode || pendingShortcutMode;
           const nextView =
-            !isSpecialRoute && !authRoute && !isRootHome
+            !isSpecialRoute && !authRoute && (!isRootHome || !new URLSearchParams(window.location.search).has('home'))
               ? modeTarget === 'cashier'
                 ? 'cashier'
                 : 'dashboard'
               : undefined;
-          const hydrated = await hydrateStoreSession(targetSlug, null, nextView);
+          let hydrated = await hydrateStoreSession(targetSlug, null, nextView);
+          for (let i = 0; !hydrated && i < 2; i++) {
+            await new Promise((r) => setTimeout(r, 1500));
+            hydrated = await hydrateStoreSession(targetSlug, null, nextView);
+          }
           if (hydrated && nextView === 'dashboard') {
             const rec = findLocalRestaurantBySlugOrShopId(targetSlug);
             replacePathSafely(`/dashboard/${rec?.storeSlug || targetSlug}`);
@@ -598,7 +736,8 @@ function AppShell({
     if (!activeShopId.startsWith('shop-')) return;
 
     const unsubShop = subscribeToShop(activeShopId, (s) => {
-      if (s) setActiveShop(s);
+      // Branches are not stored in Firestore (rules); keep the ones we already have.
+      if (s) setActiveShop((prev) => (prev && prev.id === s.id && !s.branches && prev.branches ? { ...s, branches: prev.branches } : s));
     });
     const unsubProducts = subscribeToProducts(activeShopId, (prods) => {
       setShopProducts(prods);
@@ -612,7 +751,12 @@ function AppShell({
         fresh.forEach((o) => seenOrderIds!.add(o.id));
         if (fresh.some((o) => o.source !== 'cashier')) playOrderBeep();
       }
-      setShopOrders(ords);
+      // Keep menu orders that only live in the server inbox (e.g. awaiting WhatsApp).
+      setShopOrders((prev) => {
+        const ids = new Set(ords.map((o) => o.id));
+        const keep = prev.filter((o) => !ids.has(o.id) && o.source === 'menu');
+        return keep.length ? [...ords, ...keep].sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0)) : ords;
+      });
     });
     const unsubTables = subscribeToTables(activeShopId, (tbls) => {
       setShopTables(tbls);
@@ -625,18 +769,38 @@ function AppShell({
     };
   }, [activeShopId, currentUser, authSyncTick]);
 
-  // Orders from shared menu links (non-Firestore shops) arrive through a lightweight server inbox.
+  // A Google-signed-in owner should not have to type a shop password to see live numbers: trade the
+  // live Firebase session for a durable merchant token as soon as the shop is known. The token is
+  // saved for that shop, so inventory, the order inbox and analytics keep working even after the
+  // browser drops the Firebase session.
+  useEffect(() => {
+    if (!activeShopId || !activeShop) return;
+    if (!auth.currentUser) return;
+    if (storedOwnerTokenForShop(activeShopId)) return;
+    // Already holding a signed merchant token for this device: nothing to mint.
+    if ((getStoredAuthSession().token || '').split('.').length === 2) return;
+    void mintOwnerToken(activeShopId, activeShop.storeSlug || activeShopId);
+  }, [activeShopId, activeShop]);
+
+  // Orders from shared menu links arrive through a lightweight server inbox. Every shop id
+  // starts with 'shop-' (Firestore-backed and registry shops alike), so poll the inbox for
+  // any shop with a merchant session; the merge is id-based, so Firestore-mirrored orders
+  // that were also copied to the inbox dedupe cleanly.
   const inboxSeqRef = useRef<number | null>(null);
   useEffect(() => {
-    if (!activeShopId || activeShopId.startsWith('shop-')) return;
+    if (!activeShopId) return;
     if (!getStoredAuthSession().token) return;
     const shopId = activeShopId;
     inboxSeqRef.current = null;
     let stopped = false;
+    const inboxSeen = new Map<string, string>();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const merge = (incoming: Order[]) => {
+    const merge = (incoming: Order[], resetAt = 0) => {
       setShopOrders((prev) => {
-        const byId = new Map(prev.map((o) => [o.id, o]));
+        // The owner zeroed this shop's data: anything this device still holds from before that
+        // moment is gone, not merged back in.
+        const kept = resetAt > 0 ? prev.filter((o) => Number(o.createdAt || 0) >= resetAt) : prev;
+        const byId = new Map(kept.map((o) => [o.id, o]));
         incoming.forEach((o) => byId.set(o.id, { ...byId.get(o.id), ...o }));
         const next = Array.from(byId.values()).sort(
           (a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0)
@@ -655,8 +819,13 @@ function AppShell({
           const data = await fetchInboxOrders(shopId);
           if (data) {
             inboxSeqRef.current = data.seq;
-            merge(data.orders);
-            if (!first) playOrderBeep();
+            // Beep only for a real new order: first seen as 'new', or just confirmed via WhatsApp.
+            const ring = data.orders.some(
+              (o) => o.status === 'new' && o.source !== 'cashier' && inboxSeen.get(o.id) !== 'new'
+            );
+            data.orders.forEach((o) => inboxSeen.set(o.id, String(o.status)));
+            merge(data.orders, data.resetAt || 0);
+            if (!first && ring) playOrderBeep();
           }
         }
       }
@@ -696,7 +865,8 @@ function AppShell({
       const firstSlug = firstShop.storeSlug || firstShop.id;
       setActiveShopId(firstShop.id);
       setActiveShop(firstShop);
-      setAuthSessionStorage(firstSlug, `fb-${user.uid}`);
+      const durableNew = await mintOwnerToken(firstShop.id, firstSlug);
+      if (!durableNew) setAuthSessionStorage(firstSlug, `fb-${user.uid}`);
       replacePathSafely(`/dashboard/${firstSlug}`);
       setView('dashboard');
     } else {
@@ -707,7 +877,16 @@ function AppShell({
 
   // On logout: remove ONLY "token", keep "lastStore" so login input stays pre-filled
   const handleLogout = async () => {
+    // Logging out revokes the durable owner token server-side, so a copied value stops working.
+    if (activeShopId) {
+      await revokeOwnerTokens(activeShopId, activeShop?.storeSlug || getStoredAuthSession().lastStore || '');
+    } else {
+      forgetOwnerToken(getStoredAuthSession().lastStore || '');
+    }
     clearAuthTokenKeepLastStore();
+    // The inventory panel keeps a device copy so it can work without a session; a sign-out must
+    // take that copy with it, or the next person at this browser could read the shop's stock.
+    clearLocalInventories();
     if (auth.currentUser) {
       try {
         await signOut(auth);
@@ -730,7 +909,8 @@ function AppShell({
       (getStoredAuthSession().token && activeShop)
   );
 
-  if (view !== 'storefront' && (bootSplash || !authReady)) {
+  const fastOwnerReady = fastOwnerRef.current && view === 'dashboard' && Boolean(activeShop);
+  if (view !== 'storefront' && !fastOwnerReady && (bootSplash || !authReady)) {
     return <PlatformLoader subtitle="جاري تحميل المنصة..." />;
   }
 
@@ -961,7 +1141,7 @@ function AppShell({
     );
   }
 
-  // Enforce 7-day trial expiration & Admin-only approval on Merchant Portal views
+  // Enforce trial expiration (48 hours from signup) & Admin-only approval on Merchant Portal views
   if (
     activeShop &&
     hasMerchantSession &&
@@ -1000,8 +1180,8 @@ function AppShell({
                 <h1 className="text-xl sm:text-2xl font-black text-[#14201A] dark:text-[#E8F2EB] leading-snug">
                   {tx(
                     isEn,
-                    'انتهت الفترة المجانية، لتفعيل المنيو تواصل مع إدارة غزالو',
-                    'Free trial ended — contact Ghazalo team to activate your menu'
+                    'المنيو محتاج تفعيل، تواصل مع إدارة غزالو لتفعيله',
+                    'This menu needs activating — contact the Ghazalo team to activate it'
                   )}
                 </h1>
                 <p className="text-sm font-bold text-[#4B5B52] dark:text-[#A3B5AA] leading-relaxed">
@@ -1120,25 +1300,24 @@ function AppShell({
         forceZeroFeesGlobally={forceZeroFeesGlobally}
         onBackDashboard={() => setView('dashboard')}
         onOrderCreated={(newOrder) => {
-          if (!activeShop.id.startsWith('shop-')) {
-            setShopOrders((prev) => {
-              const next = [newOrder, ...prev.filter((o) => o.id !== newOrder.id)];
-              saveLocalOrders(activeShop.id, next);
-              return next;
-            });
-          }
+          // Registry shops keep orders in the server inbox; Firestore-backed shops also get
+          // them via the Firestore write inside CashierPage. Doing both dedupes by id.
+          setShopOrders((prev) => {
+            const next = [newOrder, ...prev.filter((o) => o.id !== newOrder.id)];
+            saveLocalOrders(activeShop.id, next);
+            return next;
+          });
+          void postPosOrder(activeShop.id, newOrder);
         }}
         onOrderStatusChange={(orderId, nextStatus) => {
-          if (!activeShop.id.startsWith('shop-')) {
-            void pushOrderStatus(activeShop.id, orderId, nextStatus);
-            setShopOrders((prev) => {
-              const next = prev.map((o) =>
-                o.id === orderId ? { ...o, status: nextStatus } : o
-              );
-              saveLocalOrders(activeShop.id, next);
-              return next;
-            });
-          }
+          void pushOrderStatus(activeShop.id, orderId, nextStatus);
+          setShopOrders((prev) => {
+            const next = prev.map((o) =>
+              o.id === orderId ? { ...o, status: nextStatus } : o
+            );
+            saveLocalOrders(activeShop.id, next);
+            return next;
+          });
         }}
       />
       </>
@@ -1155,16 +1334,14 @@ function AppShell({
         onBackDashboard={() => setView('dashboard')}
         onOpenCashier={() => setView('cashier')}
         onOrderStatusUpdated={(orderId, nextStatus) => {
-          if (!activeShop.id.startsWith('shop-')) {
-            void pushOrderStatus(activeShop.id, orderId, nextStatus);
-            setShopOrders((prev) => {
-              const next = prev.map((o) =>
-                o.id === orderId ? { ...o, status: nextStatus } : o
-              );
-              saveLocalOrders(activeShop.id, next);
-              return next;
-            });
-          }
+          void pushOrderStatus(activeShop.id, orderId, nextStatus);
+          setShopOrders((prev) => {
+            const next = prev.map((o) =>
+              o.id === orderId ? { ...o, status: nextStatus } : o
+            );
+            saveLocalOrders(activeShop.id, next);
+            return next;
+          });
         }}
       />
       </>
@@ -1273,6 +1450,10 @@ function AppShell({
     );
   }
 
+  if (luxePreviewOn() && window.location.pathname === '/') {
+    return <React.Suspense fallback={<PlatformLoader />}><LandingLuxe /></React.Suspense>;
+  }
+
   return (
     <LandingPage
       darkMode={darkMode}
@@ -1306,6 +1487,20 @@ function AppShell({
       }}
     />
   );
+}
+
+/** Preview flag for the black/gold 3D look on owner pages: open any page with ?luxe=1 (kept for the browser session), ?luxe=0 turns it off. */
+function luxePreviewOn(): boolean {
+  try {
+    const q = new URLSearchParams(window.location.search).get('luxe');
+    if (q === '1') sessionStorage.setItem('gz-luxe', '1');
+    if (q === '0') sessionStorage.removeItem('gz-luxe');
+    if (sessionStorage.getItem('gz-luxe') !== '1') return false;
+    const p = window.location.pathname;
+    return p === '/' || p === '/login' || p === '/signup' || p === '/onboarding' || p.startsWith('/dashboard') || p === '/luxe';
+  } catch {
+    return false;
+  }
 }
 
 function AppRouter() {
@@ -1379,6 +1574,7 @@ function AppRouter() {
 
   return (
     <>
+      {luxePreviewOn() && <React.Suspense fallback={null}><LuxeSkin /></React.Suspense>}
       {mapsQuotaExceeded && (
         <div
           dir="ltr"
@@ -1413,6 +1609,7 @@ function AppRouter() {
         <Route path="/onboarding" element={appShellNode} />
         <Route path="/admin/*" element={appShellNode} />
         <Route path="/dashboard/*" element={appShellNode} />
+        <Route path="/luxe" element={<React.Suspense fallback={<PlatformLoader />}><LandingLuxe /></React.Suspense>} />
         <Route path="/explore" element={<ExplorePage darkMode={darkMode} />} />
         <Route path="/menu/:slug" element={menuPageNode} />
         <Route path="/:slug/menu" element={menuPageNode} />
@@ -1424,11 +1621,13 @@ function AppRouter() {
 
 export default function App() {
   const cm = window.location.pathname.match(/^\/c\/([A-Za-z0-9_-]{1,128})\/([A-Za-z0-9_-]{20,128})\/?$/);
-  if (cm) return <CashierLinkPage shopId={cm[1]} linkKey={cm[2]} />;
+  if (cm) return <React.Suspense fallback={<PlatformLoader />}><CashierLinkPage shopId={cm[1]} linkKey={cm[2]} /></React.Suspense>;
   return (
     <ErrorBoundary>
       <BrowserRouter>
-        <AppRouter />
+        <React.Suspense fallback={<PlatformLoader />}>
+          <AppRouter />
+        </React.Suspense>
       </BrowserRouter>
       <OfflineIndicator />
     </ErrorBoundary>

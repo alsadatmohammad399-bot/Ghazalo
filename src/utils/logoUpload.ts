@@ -155,3 +155,50 @@ export async function compressProductPhotoFile(file: File): Promise<string> {
   }
   throw new Error('حجم الصورة كبير جداً، اختر صورة أخرى.');
 }
+
+/**
+ * Upload one real dish photo at high quality: the server stores it in the permanent media
+ * store (up to 1600px, JPEG q88) and returns its /api/media URL. Throws on failure so the
+ * caller can fall back to the small Firestore data-URL path.
+ */
+export async function uploadDishPhotoHQ(file: File): Promise<string> {
+  let blob: Blob = file;
+  if (file.size > 5_500_000) {
+    // Bound the upload: shrink very large originals to 2048px before sending.
+    const url = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('ملف الصورة غير صالح'));
+        el.src = url;
+      });
+      const k = Math.min(1, 2048 / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(img.width * k));
+      c.height = Math.max(1, Math.round(img.height * k));
+      const ctx = c.getContext('2d');
+      if (!ctx) throw new Error('canvas');
+      ctx.drawImage(img, 0, 0, c.width, c.height);
+      blob = await new Promise<Blob>((resolve, reject) =>
+        c.toBlob((b) => (b ? resolve(b) : reject(new Error('blob'))), 'image/jpeg', 0.92)
+      );
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('تعذر قراءة الصورة'));
+    reader.readAsDataURL(blob);
+  });
+  const r = await fetch('/api/dish-photo', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ data: dataUrl.split(',')[1] || '' }),
+  });
+  const d = (await r.json().catch(() => null)) as { ok?: boolean; url?: string } | null;
+  if (!r.ok || !d?.ok || !d.url) throw new Error('upload failed');
+  return d.url;
+}

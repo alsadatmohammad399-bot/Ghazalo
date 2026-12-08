@@ -5,6 +5,7 @@ import {
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   updateProfile,
 } from 'firebase/auth';
@@ -148,7 +149,13 @@ export const AuthFormPanel: React.FC<AuthFormPanelProps> = ({
   const [businessName, setBusinessName] = useState('');
   const [phoneInput, setPhoneInput] = useState('');
   const [emailInput, setEmailInput] = useState('');
-  const [loginIdentifier, setLoginIdentifier] = useState('');
+  const [loginIdentifier, setLoginIdentifier] = useState(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('owner') || localStorage.getItem('lastStore') || '';
+    } catch {
+      return '';
+    }
+  });
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -237,7 +244,26 @@ export const AuthFormPanel: React.FC<AuthFormPanelProps> = ({
     setInfoMsg('');
     setGoogleLoading(true);
     try {
-      const cred = await signInWithPopup(auth, googleProvider);
+      // Popup first: it is the flow that works with Chrome's third-party storage blocking, because
+      // the credential comes back from the popup to this window. The redirect flow needs
+      // cross-site storage on the firebaseapp.com handler and fails there. If the popup cannot run
+      // at all, fall back to the redirect so the owner still has a way in.
+      const cred = await signInWithPopup(auth, googleProvider).catch(async (err: unknown) => {
+        const code = String((err as { code?: string })?.code || '');
+        if (
+          code === 'auth/popup-blocked' ||
+          code === 'auth/operation-not-supported-in-this-environment' ||
+          code === 'auth/web-storage-unsupported' ||
+          code === 'auth/cancelled-popup-request' ||
+          code === 'auth/popup-closed-by-user' ||
+          code === 'auth/timeout'
+        ) {
+          await signInWithRedirect(auth, googleProvider);
+          return null;
+        }
+        throw err;
+      });
+      if (!cred) return;
       const user = cred.user;
       if (!isUserActivated(user)) {
         try {
@@ -393,7 +419,74 @@ export const AuthFormPanel: React.FC<AuthFormPanelProps> = ({
     }
 
     const isEmail = rawId.includes('@');
-    const cleanEmail = isEmail ? rawId.toLowerCase() : lookupEmailByPhone(rawId);
+    let cleanEmail = isEmail ? rawId.toLowerCase() : lookupEmailByPhone(rawId);
+    if (!isEmail && !cleanEmail) {
+      // Fresh device: the phone -> email map lives only in this browser. Ask the server for an exact match.
+      try {
+        const rr = await fetch('/api/store-auth/resolve-phone', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ phone: rawId }),
+        });
+        if (rr.ok) {
+          const rj = (await rr.json()) as { email?: string };
+          if (rj.email) cleanEmail = String(rj.email).toLowerCase();
+        }
+      } catch {
+        // ignore: fall through to the normal "no account" path
+      }
+    }
+
+    // The server APIs only accept a credential the server itself signed. A local record can confirm
+    // the password, but the session marker it used to store ("ghz-token-...") is not a credential:
+    // inventory, the order inbox and analytics all answer 401 to it, so a perfectly correct password
+    // login ended up with a panel saying the session had ended. Ask the server for the real token
+    // first, and keep the offline marker only when the server cannot answer.
+    const completeStorePasswordLogin = async (
+      slug: string,
+      shopId: string,
+      record: DemoRestaurantRecord | null
+    ): Promise<void> => {
+      let serverRejected = '';
+      try {
+        const srvRes = await fetch('/api/store-auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ identifier: rawId, password }),
+        });
+        const srvData = (await srvRes.json()) as {
+          ok?: boolean;
+          token?: string;
+          storeSlug?: string;
+          shopId?: string;
+          error?: string;
+        };
+        if (srvRes.ok && srvData.ok && srvData.token && srvData.storeSlug) {
+          setAuthSessionStorage(srvData.storeSlug, srvData.token);
+          onStoreLoginSuccess?.({
+            storeSlug: srvData.storeSlug,
+            shopId: srvData.shopId || shopId,
+            token: srvData.token,
+            record,
+          });
+          return;
+        }
+        // The server answered and said no. Storing a local marker here used to hand the owner a
+        // session the server refuses, so every panel said "السيرفر رفض جلسة المتجر" and signing in
+        // again looped. Say what actually happened instead.
+        serverRejected = String(srvData?.error || '').trim();
+      } catch {
+        // offline, or the server is unreachable: fall through to the local session marker
+      }
+      if (serverRejected) {
+        setErrorMsg(serverRejected);
+        setLoading(false);
+        return;
+      }
+      const token = `ghz-token-${slug}-${Date.now()}`;
+      setAuthSessionStorage(slug, token);
+      onStoreLoginSuccess?.({ storeSlug: slug, shopId, token, record });
+    };
 
     setLoading(true);
     try {
@@ -442,26 +535,12 @@ export const AuthFormPanel: React.FC<AuthFormPanelProps> = ({
           const restMatch = findLocalRestaurantByIdentifier(rawId);
 
           if (userMatch && userMatch.password === password) {
-            const token = `ghz-token-${userMatch.storeSlug}-${Date.now()}`;
-            setAuthSessionStorage(userMatch.storeSlug, token);
-            onStoreLoginSuccess?.({
-              storeSlug: userMatch.storeSlug,
-              shopId: userMatch.shopId,
-              token,
-              record: restMatch,
-            });
+            await completeStorePasswordLogin(userMatch.storeSlug, userMatch.shopId, restMatch);
             return;
           }
 
           if (restMatch && restMatch.password === password) {
-            const token = `ghz-token-${restMatch.storeSlug}-${Date.now()}`;
-            setAuthSessionStorage(restMatch.storeSlug, token);
-            onStoreLoginSuccess?.({
-              storeSlug: restMatch.storeSlug,
-              shopId: restMatch.shopId,
-              token,
-              record: restMatch,
-            });
+            await completeStorePasswordLogin(restMatch.storeSlug, restMatch.shopId, restMatch);
             return;
           }
 
@@ -501,26 +580,12 @@ export const AuthFormPanel: React.FC<AuthFormPanelProps> = ({
       const restMatch = findLocalRestaurantByIdentifier(rawId);
 
       if (userMatch && userMatch.password === password) {
-        const token = `ghz-token-${userMatch.storeSlug}-${Date.now()}`;
-        setAuthSessionStorage(userMatch.storeSlug, token);
-        onStoreLoginSuccess?.({
-          storeSlug: userMatch.storeSlug,
-          shopId: userMatch.shopId,
-          token,
-          record: restMatch,
-        });
+        await completeStorePasswordLogin(userMatch.storeSlug, userMatch.shopId, restMatch);
         return;
       }
 
       if (restMatch && restMatch.password === password) {
-        const token = `ghz-token-${restMatch.storeSlug}-${Date.now()}`;
-        setAuthSessionStorage(restMatch.storeSlug, token);
-        onStoreLoginSuccess?.({
-          storeSlug: restMatch.storeSlug,
-          shopId: restMatch.shopId,
-          token,
-          record: restMatch,
-        });
+        await completeStorePasswordLogin(restMatch.storeSlug, restMatch.shopId, restMatch);
         return;
       }
 
@@ -672,6 +737,11 @@ export const AuthFormPanel: React.FC<AuthFormPanelProps> = ({
           </p>
         </div>
 
+        {mode === 'login' && /[?&]owner=/.test(window.location.search) && (
+          <div className="rounded-[18px] p-3 bg-[#111827] text-white text-xs font-extrabold leading-relaxed">
+            دخول صاحب المطعم: اسم المطعم ({loginIdentifier}) مكتوب جاهز. اكتب كلمة السر اللي اتبعتتلك واضغط دخول، وهتلاقي «التوصيل والمناطق» في الإعدادات.
+          </div>
+        )}
         {errorMsg && (
           <div className="rounded-[16px] bg-[#FEF9C3] border border-[#FACC15] p-3 text-xs font-extrabold text-[#14201A] leading-relaxed">
             {errorMsg}
@@ -743,7 +813,7 @@ export const AuthFormPanel: React.FC<AuthFormPanelProps> = ({
         </div>
 
         <div className="rounded-[18px] p-3 bg-[#DCFCE7] dark:bg-[#173323] text-[#14532D] dark:text-[#BBF7D0] text-xs font-extrabold">
-          7 أيام مجاناً تفتح كل المزايا بدون رسوم وبدون بطاقة بنكية
+          48 ساعة مجاناً تفتح كل المزايا بدون رسوم وبدون بطاقة بنكية
         </div>
 
         {errorMsg && (
@@ -775,7 +845,7 @@ export const AuthFormPanel: React.FC<AuthFormPanelProps> = ({
         </div>
 
         {mode === 'login' ? (
-          <form onSubmit={(e) => void handleLoginSubmit(e)} className="space-y-3">
+          <form noValidate onSubmit={(e) => void handleLoginSubmit(e)} className="space-y-3">
             <div>
               <label className="block text-xs font-extrabold mb-1">
                 الجيميل أو رقم الموبايل
@@ -800,7 +870,7 @@ export const AuthFormPanel: React.FC<AuthFormPanelProps> = ({
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••"
-                  className="sf-inp pl-11"
+                  className="sf-inp pl-11" style={{ paddingLeft: "2.75rem" }}
                 />
                 <button
                   type="button"
@@ -832,7 +902,7 @@ export const AuthFormPanel: React.FC<AuthFormPanelProps> = ({
             </button>
           </form>
         ) : (
-          <form onSubmit={(e) => void handleSignupSubmit(e)} className="space-y-3">
+          <form noValidate onSubmit={(e) => void handleSignupSubmit(e)} className="space-y-3">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-extrabold mb-1">الاسم</label>
@@ -905,7 +975,7 @@ export const AuthFormPanel: React.FC<AuthFormPanelProps> = ({
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••"
-                  className="sf-inp pl-11"
+                  className="sf-inp pl-11" style={{ paddingLeft: "2.75rem" }}
                 />
                 <button
                   type="button"
@@ -927,7 +997,7 @@ export const AuthFormPanel: React.FC<AuthFormPanelProps> = ({
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
                   placeholder="••••••"
-                  className="sf-inp pl-11"
+                  className="sf-inp pl-11" style={{ paddingLeft: "2.75rem" }}
                 />
                 <button
                   type="button"
@@ -949,7 +1019,7 @@ export const AuthFormPanel: React.FC<AuthFormPanelProps> = ({
               className="sf-btn-primary w-full min-h-[54px] text-sm"
             >
               {loading && <Loader2 className="w-4 h-4 animate-spin" />}
-              <span>إنشاء الحساب — 7 أيام مجاني</span>
+              <span>إنشاء الحساب — 48 ساعة مجاني</span>
             </button>
           </form>
         )}

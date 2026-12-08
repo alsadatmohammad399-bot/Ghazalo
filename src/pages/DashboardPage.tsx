@@ -1,3 +1,4 @@
+import { EGYPT_AREAS, EGYPT_GOVERNORATES } from '../data/egyptAreas';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CashierLinkCard } from '../components/CashierLinkCard';
 import {
@@ -15,6 +16,7 @@ import {
   ImagePlus,
   LayoutGrid,
   Loader2,
+  LogIn,
   LogOut,
   Mail,
   MapPin,
@@ -40,31 +42,37 @@ import {
   Utensils,
   X,
 } from 'lucide-react';
+import { InventoryPanel } from '../components/InventoryPanel';
 import { MenuTemplateShowcase } from '../components/MenuTemplateShowcase';
 import { MultiMenuUploader } from '../components/MultiMenuUploader';
+import { newBranchesOnly, cleanAutoBranches, type DetectedBranch } from '../utils/branchDetect';
 import { MenuTextPaste } from '../components/MenuTextPaste';
+import { OfferTextPaste } from '../components/OfferTextPaste';
 import { PWAInstallButton } from '../components/PWAInstallButton';
-import { QrCodeImage, downloadQrPng } from '../components/QrToolkit';
+import { QrCodeImage, downloadQrPng, downloadQrPosterPdf } from '../components/QrToolkit';
 import { StoreLocationPicker } from '../components/StoreLocationPicker';
 import { StorefrontPage } from './StorefrontPage';
+import { fetchMenuAnalyticsResult, type MenuAnalytics } from '../utils/menuAnalytics';
 import { auth } from '../firebase';
 import {
   addProduct,
   addProductsBatch,
+  ensureFirestoreShop,
   backfillShopMissingPhotos,
   deleteProduct,
   renameShopCategory,
   updateProduct,
   updateShop,
 } from '../services/firestoreService';
-import { parseCoordinatesFromGoogleMapsUrl, sanitizeExternalUrl } from '../utils/adsTracking';
+import { parseCoordinatesFromGoogleMapsUrl, sanitizeExternalUrl, normalizeSocialUrl } from '../utils/adsTracking';
 import {
   formatMoney,
   getShopAccessState,
   getShopThemeHex,
 } from '../utils/calculations';
 import { resolveDishPhotoClient } from '../utils/dishPhotoResolver';
-import { compressCoverFile, compressLogoFile, compressProductPhotoFile } from '../utils/logoUpload';
+import { compressCoverFile, compressLogoFile, compressProductPhotoFile, uploadDishPhotoHQ } from '../utils/logoUpload';
+import { prepareMenuFileForAi } from '../utils/menuFilePrep';
 import { getCategoryCulinaryRank, sortProductsCulinary } from '../utils/menuSorting';
 import { MENU_TEMPLATES } from '../utils/menuTemplates';
 import { getProductOptions, parseVariantsInput } from '../utils/productVariants';
@@ -97,7 +105,34 @@ import {
   type Order,
   type Product,
   type Shop,
+  type ShopBranch,
 } from '../types';
+
+const SETTINGS_DEEPLINK_ONCE = {
+  v: typeof window !== 'undefined' && /[?&]settings=delivery/.test(window.location.search),
+};
+
+/** Zeros for the whole window, used only when the numbers cannot be loaded: the sheet still opens
+ *  with a quiet note instead of a dead end. */
+function emptyMenuAnalytics(): MenuAnalytics {
+  const days: Array<{ d: string; views: number; intents: number; orders: number }> = [];
+  for (let i = 29; i >= 0; i -= 1) {
+    const d = new Date(Date.now() - i * 86400000);
+    days.push({
+      d: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`,
+      views: 0,
+      intents: 0,
+      orders: 0,
+    });
+  }
+  const zeros = { views: 0, intents: 0, orders: 0 };
+  return {
+    today: days[days.length - 1].d,
+    days,
+    sums: { today: zeros, d7: zeros, d30: zeros },
+    viewsSince: '',
+  };
+}
 
 interface DashboardPageProps {
   shop: Shop;
@@ -123,6 +158,8 @@ interface DashboardPageProps {
   onOpenAdmin: () => void;
   onLogout: () => void;
 }
+
+const LEGACY_DEFAULT_DELIVERY_TIME = ['30-45 دقيقة', '30-45 mins'];
 
 export const DashboardPage: React.FC<DashboardPageProps> = ({
   shop,
@@ -151,14 +188,59 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [designModalOpen, setDesignModalOpen] = useState(false);
   const [reportsModalOpen, setReportsModalOpen] = useState(false);
+  const [inventoryModalOpen, setInventoryModalOpen] = useState(false);
   const [subscriptionModalOpen, setSubscriptionModalOpen] = useState(false);
   const [contactModalOpen, setContactModalOpen] = useState(false);
+  useEffect(() => {
+    try {
+      if (SETTINGS_DEEPLINK_ONCE.v || new URLSearchParams(window.location.search).get('settings') === 'delivery') {
+        SETTINGS_DEEPLINK_ONCE.v = false;
+        setSettingsModalOpen(true);
+      }
+    } catch {
+      /* ignore */
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const [selectedSubscriptionPlan, setSelectedSubscriptionPlan] = useState<'monthly' | 'yearly'>('yearly');
   const [menuLinkCopied, setMenuLinkCopied] = useState(false);
   const { isEn, setLang } = useUiLang();
+  // Menu analytics: how many people opened the menu and how many ordered (server-side counters).
+  const [analyticsModalOpen, setAnalyticsModalOpen] = useState(false);
+  const [analytics, setAnalytics] = useState<MenuAnalytics | null>(null);
+  const [analyticsBusy, setAnalyticsBusy] = useState(false);
+  const [analyticsError, setAnalyticsError] = useState('');
+  // The analytics call was refused for auth: only signing in again can bring the numbers back.
+  const [analyticsAuthFailed, setAnalyticsAuthFailed] = useState(false);
+  const [analyticsRefresh, setAnalyticsRefresh] = useState(0);
+  useEffect(() => {
+    if (!shop.id || shop.id.startsWith('demo')) return;
+    let cancelled = false;
+    setAnalyticsBusy(true);
+    void fetchMenuAnalyticsResult(shop.id, shop.storeSlug || '').then((res) => {
+      if (cancelled) return;
+      if (res.data) {
+        setAnalytics(res.data);
+        setAnalyticsError('');
+        setAnalyticsAuthFailed(false);
+      } else {
+        setAnalyticsAuthFailed(res.authFailed);
+        setAnalyticsError(tx(isEn, 'تعذر تحميل الأرقام دلوقتي. جرّب تاني.', 'Could not load the numbers right now. Try again.'));
+      }
+      setAnalyticsBusy(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shop.id, shop.storeSlug, analyticsRefresh, analyticsModalOpen]);
+  // Zeros plus a quiet note when the numbers cannot be loaded, so the card and the sheet never dead-end.
+  const analyticsView = analytics ?? (analyticsBusy ? null : emptyMenuAnalytics());
   const [themePref, setThemePref] = useState<'فاتح' | 'داكن' | 'النظام'>(darkMode ? 'داكن' : 'فاتح');
 
   const latestProductsRef = useRef<Product[]>(products);
+  const replaceMenuPendingRef = useRef(false);
+  const [replaceMenuArmed, setReplaceMenuArmed] = useState(false);
   useEffect(() => {
     latestProductsRef.current = products;
   }, [products]);
@@ -189,10 +271,22 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const [offerSalePrice, setOfferSalePrice] = useState('');
   const [offerLabel, setOfferLabel] = useState('عرض خاص');
   const [addingOffer, setAddingOffer] = useState(false);
+  const [offerImage, setOfferImage] = useState('');
+  const [offerImageBusy, setOfferImageBusy] = useState(false);
+  const [offerPhotoBusyId, setOfferPhotoBusyId] = useState<string | null>(null);
+  const [offerBulkBusy, setOfferBulkBusy] = useState<{ done: number; total: number } | null>(null);
+  const [offerAiBusy, setOfferAiBusy] = useState<{ done: number; total: number } | null>(null);
+  const [offerAiNote, setOfferAiNote] = useState('');
 
   // Photo Backfill message inside Products Manager
   const [aiBusy, setAiBusy] = useState(false);
   const [aiMessage, setAiMessage] = useState('');
+  // Real food photos uploaded by the owner, matched to menu items automatically (owner can fix by hand).
+  type PhotoMatchRow = { key: string; url: string; itemId: string; confidence: number; label: string };
+  const [matchRows, setMatchRows] = useState<PhotoMatchRow[]>([]);
+  const [matchBusy, setMatchBusy] = useState(false);
+  const [matchMsg, setMatchMsg] = useState('');
+  const dishPhotosInputRef = useRef<HTMLInputElement | null>(null);
 
   // Settings (Design, Template, Brand Logo, Cover, Delivery & Optional Fees) form state
   const logoInputRef = useRef<HTMLInputElement | null>(null);
@@ -200,6 +294,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   const [editNameAr, setEditNameAr] = useState(shop.nameAr);
   const [editWhatsapp, setEditWhatsapp] = useState(shop.whatsapp || '');
   const [editAddress, setEditAddress] = useState(shop.address || '');
+  const [editBranches, setEditBranches] = useState<ShopBranch[]>(cleanAutoBranches(shop.branches) || []);
   const [editTemplate, setEditTemplate] = useState<MenuTemplateId>(
     normalizeMenuTemplateId(shop.menuTemplate)
   );
@@ -218,12 +313,21 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
   // Delivery & Optional Fees (All OFF by default)
   const editsInitializedRef = useRef(false);
+  const snapExtraRef = useRef<Partial<Shop>>({});
   const [editDeliveryFee, setEditDeliveryFee] = useState(String(shop.deliveryFee ?? 0));
   const [editFreeDelivery, setEditFreeDelivery] = useState(Boolean(shop.freeDelivery));
+  const [editDeliveryByArea, setEditDeliveryByArea] = useState(Boolean(shop.deliveryByArea || snapExtraRef.current.deliveryByArea));
   const [editFreeDeliveryMinOrder, setEditFreeDeliveryMinOrder] = useState(
     shop.freeDeliveryMinOrder ? String(shop.freeDeliveryMinOrder) : ''
   );
-  const [editDeliveryTime, setEditDeliveryTime] = useState(shop.deliveryTime || '30-45 دقيقة');
+  const [editDeliveryTime, setEditDeliveryTime] = useState(LEGACY_DEFAULT_DELIVERY_TIME.includes((shop.deliveryTime || '').trim()) ? '' : shop.deliveryTime || '');
+  const [editGovernorate, setEditGovernorate] = useState(shop.deliveryGovernorate || '');
+  const [editAreas, setEditAreas] = useState<Array<{ name: string; fee: string }>>(
+    (shop.deliveryAreas || []).map((a) => ({ name: a.name, fee: String(a.fee) }))
+  );
+  const [newAreaName, setNewAreaName] = useState('');
+  const [editRequireWa, setEditRequireWa] = useState(shop.waConfirmOptOut !== true);
+  const [editVfc, setEditVfc] = useState(shop.vodafoneCashNumber || '');
   const [editEnableServiceFee, setEditEnableServiceFee] = useState(Boolean(shop.enableServiceFee));
   const [editServiceFeePct, setEditServiceFeePct] = useState(
     shop.serviceFeePct ? String(shop.serviceFeePct) : '0'
@@ -300,6 +404,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     setEditWhatsapp(shop.whatsapp || '');
     setEditCity(shop.city || '');
     setEditAddress(shop.address || '');
+    setEditBranches(cleanAutoBranches(shop.branches) || []);
     setEditTemplate(presetTpl || normalizeMenuTemplateId(shop.menuTemplate));
     setEditThemeColor(shop.themeColor || 'أخضر');
     setEditThemeMode(shop.themeMode === 'dark' ? 'dark' : 'light');
@@ -308,10 +413,19 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     setEditCoverImage(shop.coverImage || '');
     setEditDeliveryFee(String(shop.deliveryFee ?? 0));
     setEditFreeDelivery(Boolean(shop.freeDelivery));
+    setEditDeliveryByArea(Boolean(shop.deliveryByArea || snapExtraRef.current.deliveryByArea));
     setEditFreeDeliveryMinOrder(
       shop.freeDeliveryMinOrder ? String(shop.freeDeliveryMinOrder) : ''
     );
-    setEditDeliveryTime(shop.deliveryTime || '30-45 دقيقة');
+    setEditDeliveryTime(LEGACY_DEFAULT_DELIVERY_TIME.includes((shop.deliveryTime || '').trim()) ? '' : shop.deliveryTime || '');
+    setEditGovernorate(shop.deliveryGovernorate || snapExtraRef.current.deliveryGovernorate || '');
+    setEditAreas((shop.deliveryAreas || snapExtraRef.current.deliveryAreas || []).map((a) => ({ name: a.name, fee: String(a.fee) })));
+    {
+      const sx = snapExtraRef.current as Partial<Shop>;
+      setEditRequireWa((shop.waConfirmOptOut ?? sx.waConfirmOptOut) !== true);
+      if (!shop.whatsapp && sx.whatsapp) setEditWhatsapp(String(sx.whatsapp));
+    }
+    setEditVfc(shop.vodafoneCashNumber || snapExtraRef.current.vodafoneCashNumber || '');
     setEditEnableServiceFee(Boolean(shop.enableServiceFee));
     setEditServiceFeePct(shop.serviceFeePct ? String(shop.serviceFeePct) : '0');
     setEditEnableVat(Boolean(shop.enableVat));
@@ -365,9 +479,43 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     shopAccess.reason === 'yearly' ||
     shopAccess.reason === 'active';
   const daysRemaining = shopAccess.daysLeft;
+  const hoursRemaining = shopAccess.hoursLeft;
 
   const canUseFirestore = Boolean(
     auth.currentUser && auth.currentUser.uid === shop.ownerId
+  );
+
+  // Banner source: the number may live in the dashboard shop, the local record, or the public menu snapshot.
+  const [waKnown, setWaKnown] = useState('');
+  // Fields the Firestore rules don't store live only in the public snapshot; load them once so the form never resets.
+  useEffect(() => {
+    let off = false;
+    (async () => {
+      try {
+        const r = await fetch(`/api/public-stores/${encodeURIComponent(storeSlug)}`);
+        if (!r.ok) return;
+        const j = await r.json();
+        if (!off && j?.shop) snapExtraRef.current = j.shop;
+      } catch { /* ignore */ }
+    })();
+    return () => { off = true; };
+  }, [storeSlug]);
+  useEffect(() => {
+    if (shop.whatsapp?.trim()) return;
+    let off = false;
+    (async () => {
+      try {
+        const r = await fetch(`/api/public-stores/${encodeURIComponent(storeSlug)}`);
+        if (!r.ok) return;
+        const j = await r.json();
+        const n = String(j?.shop?.whatsapp || j?.shop?.phone || '').trim();
+        if (!off && n) setWaKnown(n);
+      } catch { /* ignore */ }
+    })();
+    return () => { off = true; };
+  }, [shop.whatsapp, storeSlug]);
+  const hasWhatsapp = Boolean(
+    shop.whatsapp?.trim() || waKnown || (editWhatsapp.trim() && !settingsModalOpen && editWhatsapp.trim() !== (shop.whatsapp || ''))
   );
 
   const persistShopLocal = (updates: Partial<Shop>): Shop => {
@@ -412,13 +560,108 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     onProductsUpdated?.(nextProducts);
   };
 
+  // Safety net: if the owner's item list is empty but the published menu still has items
+  // (for example a failed replace/import), bring them back once per session.
+  const lastReplaceAtRef = useRef(0);
+  useEffect(() => {
+    if (canUseFirestore && shop.id) void ensureFirestoreShop(shop);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canUseFirestore, shop.id]);
+  const [importWarn, setImportWarn] = useState('');
+  const [restoreInfo, setRestoreInfo] = useState<{ count: number; busy: boolean; err: string } | null>(null);
+  const restoreFromPublished = async (): Promise<boolean> => {
+    try {
+      const slugKey = shop.storeSlug || shop.id;
+      const r = await fetch(`/api/public-stores/${encodeURIComponent(slugKey)}`, { cache: 'no-store' });
+      const d = (await r.json().catch(() => null)) as { found?: boolean; products?: Product[] } | null;
+      const list = d?.found && Array.isArray(d.products) ? d.products : [];
+      if (list.length === 0 || latestProductsRef.current.length > 0) return false;
+      const items: ExtractedMenuItem[] = list.map((p, i) => ({
+        name: p.name,
+        category: p.category || 'أصناف متنوعة',
+        price: Number(p.price) || 0,
+        description: p.description || '',
+        imageUrl: p.imageUrl || '',
+        variants: p.variants || [],
+        sortOrder: typeof p.sortOrder === 'number' ? p.sortOrder : i,
+        isOffer: Boolean(p.isOffer),
+        originalPrice: p.originalPrice,
+        offerLabel: p.offerLabel,
+      })) as ExtractedMenuItem[];
+      let ok = 0;
+      for (const it of items) {
+        try {
+          await addProductsBatch(shop.id, shop.ownerId, [it]);
+          ok++;
+        } catch {
+          if (ok === 0 && (await ensureFirestoreShop(shop))) {
+            try {
+              await addProductsBatch(shop.id, shop.ownerId, [it]);
+              ok++;
+              continue;
+            } catch {
+              // fall through
+            }
+          }
+          // keep going; report the count below
+        }
+      }
+      if (ok === 0) {
+        setRestoreInfo({ count: list.length, busy: false, err: 'تعذر الاسترجاع، جرّب تاني.' });
+        return false;
+      }
+      setRestoreInfo(null);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  useEffect(() => {
+    if (!canUseFirestore || products.length > 0) {
+      return;
+    }
+    let cancelled = false;
+    const t = window.setTimeout(async () => {
+      if (cancelled || latestProductsRef.current.length > 0) return;
+      if (replaceMenuPendingRef.current || Date.now() - lastReplaceAtRef.current < 90000) return;
+      try {
+        const slugKey = shop.storeSlug || shop.id;
+        const r = await fetch(`/api/public-stores/${encodeURIComponent(slugKey)}`, { cache: 'no-store' });
+        const d = (await r.json().catch(() => null)) as { found?: boolean; products?: Product[] } | null;
+        const n = d?.found && Array.isArray(d.products) ? d.products.length : 0;
+        if (n === 0 || cancelled) return;
+        const key = `ghazalo-autorestore-${shop.id}`;
+        if (sessionStorage.getItem(key)) {
+          setRestoreInfo({ count: n, busy: false, err: '' });
+          return;
+        }
+        sessionStorage.setItem(key, '1');
+        setRestoreInfo({ count: n, busy: true, err: '' });
+        const done = await restoreFromPublished();
+        if (!done) setRestoreInfo({ count: n, busy: false, err: '' });
+      } catch {
+        // ignore
+      }
+    }, 3500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canUseFirestore, products.length, shop.id]);
+
   const activeProductsCount = useMemo(
     () => products.filter((p) => p.available !== false).length,
     [products]
   );
 
+  const todayOrdersCount = useMemo(
+    () => orders.filter((ord) => ord.status !== 'cancelled').length,
+    [orders]
+  );
+
   const todaySales = useMemo(
-    () => orders.reduce((sum, ord) => sum + (Number(ord.total) || 0), 0),
+    () => orders.reduce((sum, ord) => sum + (ord.status === 'awaiting_whatsapp' || ord.status === 'awaiting_payment' || ord.status === 'cancelled' ? 0 : Number(ord.total) || 0), 0),
     [orders]
   );
 
@@ -485,7 +728,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         description: prodDesc.trim(),
         variants: variantsList,
         barcode: prodBarcode.trim(),
-        imageUrl: resolveDishPhotoClient(prodName.trim(), prodCategory.trim()),
+        imageUrl: resolveDishPhotoClient(prodName.trim(), ''),
       };
       const localItem: Product = {
         id: `prod-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -581,7 +824,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         originalPrice: orig,
         isOffer: true,
         offerLabel: offerLabel.trim() || 'عرض خاص',
-        imageUrl: resolveDishPhotoClient(offerName.trim(), offerCategory.trim() || 'عروض خاصة'),
+        imageUrl: offerImage || resolveDishPhotoClient(offerName.trim(), ''),
       };
       const localOffer: Product = {
         id: `prod-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -602,53 +845,378 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
       setOfferOriginalPrice('');
       setOfferSalePrice('');
       setOfferLabel('عرض خاص');
+      setOfferImage('');
     } finally {
       setAddingOffer(false);
     }
   };
 
+  // Upload or change a photo of an offer already in the offers list (same HQ path as dish photos).
+  const handleSetOfferPhoto = async (p: Product, f: File) => {
+    setOfferPhotoBusyId(p.id);
+    try {
+      let url = '';
+      try {
+        url = await uploadDishPhotoHQ(f);
+      } catch {
+        url = await compressProductPhotoFile(f);
+      }
+      persistProductsLocal(latestProductsRef.current.map((x) => (x.id === p.id ? { ...x, imageUrl: url } : x)));
+      if (canUseFirestore) {
+        try {
+          await updateProduct(shop.id, p.id, { imageUrl: url });
+        } catch {
+          // saved locally and on the public menu
+        }
+      }
+    } catch (err) {
+      window.alert(err instanceof Error ? err.message : 'تعذر معالجة الصورة');
+    } finally {
+      setOfferPhotoBusyId(null);
+    }
+  };
+
+  // Bulk offer photos: pick several photos at once; they are assigned to the visible
+  // offers in the same top-to-bottom order the owner sees in the list below.
+  const handleBulkOfferPhotos = async (files: File[]) => {
+    const targets = offerProducts;
+    const n = Math.min(files.length, targets.length);
+    if (n === 0) return;
+    setOfferBulkBusy({ done: 0, total: n });
+    try {
+      for (let i = 0; i < n; i += 1) {
+        const target = targets[i];
+        let url = '';
+        try {
+          url = await uploadDishPhotoHQ(files[i]);
+        } catch {
+          try {
+            url = await compressProductPhotoFile(files[i]);
+          } catch {
+            continue;
+          }
+        }
+        const next = latestProductsRef.current.map((x) => (x.id === target.id ? { ...x, imageUrl: url } : x));
+        persistProductsLocal(next);
+        if (canUseFirestore) {
+          try {
+            await updateProduct(shop.id, target.id, { imageUrl: url });
+          } catch {
+            // saved locally and on the public menu
+          }
+        }
+        setOfferBulkBusy({ done: i + 1, total: n });
+      }
+    } finally {
+      setOfferBulkBusy(null);
+    }
+  };
+
+  // Offer photos -> offers: each uploaded offer photo is read by the same free AI
+  // extraction used for menu photos, then added as an offer with that photo attached.
+  const handleOfferPhotoFiles = async (files: File[]) => {
+    if (!files.length || offerAiBusy) return;
+    setOfferAiNote('');
+    setOfferAiBusy({ done: 0, total: files.length });
+    let added = 0;
+    let unread = 0;
+    try {
+      for (let i = 0; i < files.length; i += 1) {
+        const f = files[i];
+        try {
+          const prepared = await prepareMenuFileForAi(f);
+          let photoUrl = '';
+          try {
+            photoUrl = await uploadDishPhotoHQ(f);
+          } catch {
+            try {
+              photoUrl = await compressProductPhotoFile(f);
+            } catch {
+              photoUrl = '';
+            }
+          }
+          const ctrl = new AbortController();
+          const timer = window.setTimeout(() => ctrl.abort(), 90000);
+          let res: Response;
+          try {
+            res = await fetch('/api/ai/extract-menu', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                files: [prepared.payload],
+                businessName: shop.nameAr || 'متجري',
+                language: isEn ? 'en' : 'ar',
+                withPhotos: false,
+              }),
+              signal: ctrl.signal,
+            });
+          } finally {
+            window.clearTimeout(timer);
+          }
+          if (!res.ok) throw new Error(`extract ${res.status}`);
+          const data = (await res.json()) as { items?: ExtractedMenuItem[] };
+          const items = (data.items || []).filter((it) => it && String(it.name || '').trim());
+          if (items.length === 0) {
+            unread += 1;
+          } else {
+            await handleExtractedOffersChunk(
+              items.map((it) => ({ ...it, imageUrl: String(it.imageUrl || '').startsWith('/api/media/') ? it.imageUrl : photoUrl || it.imageUrl }))
+            );
+            added += items.length;
+          }
+        } catch {
+          unread += 1;
+        }
+        setOfferAiBusy({ done: i + 1, total: files.length });
+      }
+    } finally {
+      setOfferAiBusy(null);
+      setOfferAiNote(
+        tx(
+          isEn,
+          added > 0
+            ? `اتضاف ${added} عرض من ${files.length} صورة${unread ? ` — ${unread} صورة متقرتش كويس` : ''}`
+            : 'مقدرتش أقرا عروض من الصور دي. جرب صورة أوضح أو الصق النص في الصندوق السحري تحت.',
+          added > 0
+            ? `${added} offers added from ${files.length} photo(s)${unread ? ` — ${unread} photo(s) unreadable` : ''}`
+            : 'Could not read offers from these photos. Try a clearer photo or paste the text below.'
+        )
+      );
+    }
+  };
+
+  // Realistic food photos for parsed offers: the AI hero shot built from the offer's
+  // contents is the default card image. A photo the owner uploads by hand for an offer
+  // is never touched (those handlers run after creation), and if photo generation is
+  // unreachable the flyer/stock image stays as the fallback.
+  const assignOfferFoodPhotos = async (items: ExtractedMenuItem[]): Promise<ExtractedMenuItem[]> => {
+    try {
+      const resp = await fetch('/api/offer-photo-urls', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: items.map((it) => ({ name: it.name, description: it.description || '', category: it.category || 'عروض خاصة' })),
+        }),
+      });
+      if (!resp.ok) return items;
+      const data = (await resp.json()) as { urls?: string[] };
+      const urls = Array.isArray(data.urls) ? data.urls : [];
+      if (!urls.length) return items;
+      const out = items.map((it, i) => (urls[i] && !String(it.imageUrl || '').startsWith('/api/media/') ? { ...it, imageUrl: urls[i] } : it));
+      // Warm the server cache in the background so the first menu visit already has the photo.
+      out.forEach((it) => {
+        if (typeof it.imageUrl === 'string' && it.imageUrl.startsWith('/api/ai-photo')) {
+          void fetch(it.imageUrl).catch(() => undefined);
+        }
+      });
+      return out;
+    } catch {
+      return items;
+    }
+  };
+
+  // Magic paste in the offers manager: everything pasted there becomes an offer.
+  const handleExtractedOffersChunk = async (items: ExtractedMenuItem[]) => {
+    const withPhotos = await assignOfferFoodPhotos(items);
+    await handleExtractedProductsChunk(
+      withPhotos.map((it) => ({
+        ...it,
+        isOffer: true,
+        offerLabel: it.offerLabel || 'عرض خاص',
+        category: it.category || 'عروض خاصة',
+      }))
+    );
+  };
+
   const handleBackfillShopPhotos = async () => {
+    if (aiBusy) return;
     setAiBusy(true);
     setAiMessage('');
     try {
-      let updatedCount = 0;
-      const updatedLocal = products.map((p) => {
-        if (!p.imageUrl || !p.imageUrl.trim()) {
-          updatedCount += 1;
-          return { ...p, imageUrl: resolveDishPhotoClient(p.name, p.category) };
-        }
-        return p;
-      });
-      if (updatedCount > 0) {
-        persistProductsLocal(updatedLocal);
-      }
-      if (canUseFirestore) {
-        try {
-          const fsCount = await backfillShopMissingPhotos(shop.id);
-          updatedCount = Math.max(updatedCount, fsCount);
-        } catch {
-          // local fallback succeeded
-        }
-      }
-      setAiMessage(
-        updatedCount > 0
+      // Items with no photo, or only the generic stock picture, get a real AI photo of that exact dish.
+      const isPlaceholder = (u?: string) => !u || !u.trim() || u.includes('/src/assets/images/');
+      // Platters / trays / combos never get an auto photo: only the owner's own tray
+      // picture is right for them (a single-dish photo there is a wrong photo).
+      const isPlatterItem = (p: { name?: string; category?: string }) =>
+        /صينية|صواني|بوكس|كومبو|باقة|وجبة مشتركة|تشكيلة|مشكل|platter|combo|box meal|family meal/i.test(
+          `${p.name || ''} ${p.category || ''}`
+        );
+      const platterSkipped = products.filter((p) => isPlaceholder(p.imageUrl) && isPlatterItem(p)).length;
+      const targets = products.filter((p) => isPlaceholder(p.imageUrl) && !isPlatterItem(p));
+      const platterNote =
+        platterSkipped > 0
           ? tx(
               isEn,
-              `تمت إضافة صور حقيقية لـ ${updatedCount} صنف بنجاح.`,
-              `Added real dish photos to ${updatedCount} items successfully.`
+              ' الصواني والأطباق المشتركة ارفعلها صور من عندك.',
+              ' Upload your own photos for the platters and shared trays.'
             )
-          : tx(isEn, 'جميع أصنافك تمتلك صوراً حقيقية بالفعل.', 'All menu items already have photos.')
+          : '';
+      if (targets.length === 0) {
+        setAiMessage(
+          platterSkipped > 0
+            ? tx(
+                isEn,
+                'الصواني والأطباق المشتركة محتاجة صور من عندك — ارفع صورة الصينية نفسها.',
+                'Platters and shared trays need your own photos - upload the real tray picture.'
+              )
+            : tx(isEn, 'كل أصنافك فيها صور بالفعل.', 'All your items already have photos.')
+        );
+        return;
+      }
+      setAiMessage(tx(isEn, `جاري تجهيز صور لـ ${targets.length} صنف... استنى شوية.`, `Preparing photos for ${targets.length} items... please wait.`));
+      const resp = await fetch('/api/dish-photo-urls', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items: targets.map((p) => ({ name: p.name, category: p.category })) }),
+      });
+      const data = (await resp.json()) as { urls?: string[] };
+      const urls = data.urls || [];
+      const results: Record<string, string> = {};
+      let done = 0;
+      let idx = 0;
+      const worker = async () => {
+        while (idx < targets.length) {
+          const i = idx++;
+          try {
+            const r = urls[i] ? await fetch(urls[i]) : null;
+            const ct = r ? r.headers.get('content-type') || '' : '';
+            if (r && r.ok && ct.startsWith('image/')) results[targets[i].id] = urls[i];
+          } catch {
+            // leave this item as it was
+          }
+          done += 1;
+          setAiMessage(tx(isEn, `جاري تجهيز الصور: ${done} من ${targets.length}`, `Preparing photos: ${done} of ${targets.length}`));
+        }
+      };
+      await Promise.all([worker(), worker(), worker()]);
+      const okIds = Object.keys(results);
+      if (okIds.length > 0) {
+        persistProductsLocal(
+          latestProductsRef.current.map((p) => (results[p.id] ? { ...p, imageUrl: results[p.id] } : p))
+        );
+        if (canUseFirestore) {
+          for (const id of okIds) {
+            try {
+              await updateProduct(shop.id, id, { imageUrl: results[id] });
+            } catch {
+              // saved locally and on the public menu
+            }
+          }
+        }
+      }
+      const failed = targets.length - okIds.length;
+      setAiMessage(
+        okIds.length === 0
+          ? tx(isEn, 'تعذر توليد الصور دلوقتي، جرب تاني بعد شوية.', 'Could not generate photos right now. Please try again shortly.')
+          : tx(
+              isEn,
+              `تم ✅ اتضافت صور لـ ${okIds.length} صنف${failed > 0 ? `، و${failed} صنف مقدرناش نجهزله صورة دلوقتي (اضغط الزرار تاني)` : ''}.${platterNote}`,
+              `Done ✅ Added photos to ${okIds.length} items${failed > 0 ? `; ${failed} could not be generated now (tap again)` : ''}.`
+            )
       );
     } catch {
       setAiMessage(
-        tx(
-          isEn,
-          'تعذر تحديث الصور حالياً، يرجى المحاولة مرة أخرى.',
-          'Could not update photos right now. Please try again.'
-        )
+        tx(isEn, 'تعذر تحديث الصور حالياً، يرجى المحاولة مرة أخرى.', 'Could not update photos right now. Please try again.')
       );
     } finally {
       setAiBusy(false);
+    }
+  };
+
+  const shrinkPhotoToBase64 = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        const max = 900;
+        const k = Math.min(1, max / Math.max(img.width, img.height));
+        const c = document.createElement('canvas');
+        c.width = Math.max(1, Math.round(img.width * k));
+        c.height = Math.max(1, Math.round(img.height * k));
+        const ctx = c.getContext('2d');
+        if (!ctx) { URL.revokeObjectURL(url); reject(new Error('canvas')); return; }
+        ctx.drawImage(img, 0, 0, c.width, c.height);
+        URL.revokeObjectURL(url);
+        resolve(c.toDataURL('image/jpeg', 0.8).split(',')[1] || '');
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('img')); };
+      img.src = url;
+    });
+
+  const handlePickDishPhotos = async (fileList: FileList | null) => {
+    const files = Array.from(fileList || []).filter((f) => f.type.startsWith('image/')).slice(0, 40);
+    if (!files.length || matchBusy) return;
+    if (products.length === 0) {
+      setMatchMsg(tx(isEn, 'ضيف أصناف الأول وبعدين ارفع الصور.', 'Add menu items first, then upload photos.'));
+      return;
+    }
+    setMatchBusy(true);
+    setMatchRows([]);
+    const itemsPayload = products.map((p) => ({ id: p.id, name: p.name, category: p.category }));
+    const rows: PhotoMatchRow[] = [];
+    let done = 0;
+    let failed = 0;
+    try {
+      for (let i = 0; i < files.length; i += 4) {
+        const chunk = files.slice(i, i + 4);
+        setMatchMsg(tx(isEn, `جاري التعرف على الصور: ${done} من ${files.length}`, `Matching photos: ${done} of ${files.length}`));
+        const imgs: Array<{ key: string; data: string }> = [];
+        for (let j = 0; j < chunk.length; j++) {
+          try { imgs.push({ key: `p${i + j}`, data: await shrinkPhotoToBase64(chunk[j]) }); } catch { failed += 1; }
+        }
+        if (imgs.length) {
+          try {
+            const r = await fetch('/api/match-dish-photos', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ images: imgs, items: itemsPayload }),
+            });
+            const d = (await r.json()) as { results?: Array<{ key: string; ok: boolean; url?: string; itemId?: string | null; confidence?: number; label?: string }> };
+            for (const x of d.results || []) {
+              if (x.ok && x.url) rows.push({ key: x.key, url: x.url, itemId: x.itemId || '', confidence: x.confidence || 0, label: x.label || '' });
+              else failed += 1;
+            }
+          } catch { failed += imgs.length; }
+        }
+        done += chunk.length;
+        setMatchRows([...rows]);
+      }
+      const matched = rows.filter((r) => r.itemId).length;
+      setMatchMsg(
+        rows.length === 0
+          ? tx(isEn, 'ما قدرناش نقرأ الصور، جرب تاني.', 'Could not read the photos, try again.')
+          : tx(
+              isEn,
+              `اتعرفنا على ${matched} من ${rows.length} صورة. راجع الربط وصحح أي صورة غلط من القائمة، وبعدين اضغط تطبيق.${failed ? ` (${failed} صورة فشلت)` : ''}`,
+              `Matched ${matched} of ${rows.length} photos. Review, fix any wrong match, then tap Apply.${failed ? ` (${failed} failed)` : ''}`
+            )
+      );
+    } finally {
+      setMatchBusy(false);
+      if (dishPhotosInputRef.current) dishPhotosInputRef.current.value = '';
+    }
+  };
+
+  const handleApplyMatchedPhotos = async () => {
+    const chosen: Record<string, string> = {};
+    for (const r of matchRows) if (r.itemId) chosen[r.itemId] = r.url; // last photo wins if two point to one item
+    const ids = Object.keys(chosen);
+    if (!ids.length) {
+      setMatchMsg(tx(isEn, 'اختار صنف لصورة واحدة على الأقل.', 'Pick an item for at least one photo.'));
+      return;
+    }
+    setMatchBusy(true);
+    try {
+      persistProductsLocal(latestProductsRef.current.map((p) => (chosen[p.id] ? { ...p, imageUrl: chosen[p.id] } : p)));
+      if (canUseFirestore) {
+        for (const id of ids) {
+          try { await updateProduct(shop.id, id, { imageUrl: chosen[id] }); } catch { /* saved locally and on the public menu */ }
+        }
+      }
+      setMatchRows([]);
+      setMatchMsg(tx(isEn, `تم ✅ اتحطت الصور على ${ids.length} صنف.`, `Done ✅ Photos applied to ${ids.length} items.`));
+    } finally {
+      setMatchBusy(false);
     }
   };
 
@@ -793,6 +1361,78 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
   const handleExtractedProductsChunk = async (items: ExtractedMenuItem[]) => {
     if (!items || items.length === 0) return;
+    if (replaceMenuPendingRef.current) {
+      // Full replace: runs once, on the first extracted chunk after the owner confirmed.
+      replaceMenuPendingRef.current = false;
+      lastReplaceAtRef.current = Date.now();
+      setReplaceMenuArmed(false);
+      const old = latestProductsRef.current;
+      const nk = (n: string) =>
+        (n || '').replace(/[\sـ]+/g, '').replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه');
+      const ownerPhotoByName = new Map<string, string>();
+      for (const op of old) {
+        if (op.imageUrl && (op.imageUrl.startsWith('/api/media/') || op.imageUrl.startsWith('data:'))) {
+          ownerPhotoByName.set(nk(op.name), op.imageUrl);
+        }
+      }
+      try {
+        localStorage.setItem(`ghazalo-menu-backup-${shop.id}`, JSON.stringify({ at: Date.now(), products: old }));
+      } catch {
+        // backup file was already downloaded
+      }
+      items = items.map((it) => {
+        const keep = ownerPhotoByName.get(nk(it.name));
+        return keep ? { ...it, imageUrl: keep } : it;
+      });
+      persistProductsLocal([]);
+      latestProductsRef.current = [];
+      if (canUseFirestore) {
+        void Promise.allSettled(old.map((p) => deleteProduct(shop.id, p.id)));
+      }
+    }
+    // Re-uploading a menu photo UPDATES items that already exist (same name + section):
+    // new prices, tiers and description replace the old extraction, owner-uploaded photos
+    // are kept, old AI/stock photos are replaced. Only truly new items are added.
+    const normKey = (n: string, c: string) =>
+      `${(n || '').replace(/[\sـ]+/g, '').replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه')}|${(c || '')
+        .replace(/[\sـ]+/g, '')
+        .replace(/[أإآ]/g, 'ا')
+        .replace(/ى/g, 'ي')
+        .replace(/ة/g, 'ه')}`;
+    const isOwnerPhoto = (u?: string) => !!u && (u.startsWith('/api/media/') || u.startsWith('data:'));
+    const existingByKey = new Map<string, Product>();
+    for (const ep of latestProductsRef.current) existingByKey.set(normKey(ep.name, ep.category), ep);
+    const updates = new Map<string, Partial<Product>>();
+    const freshItems: ExtractedMenuItem[] = [];
+    for (const it of items) {
+      const ex = existingByKey.get(normKey(it.name, it.category || 'أصناف متنوعة'));
+      if (ex && !updates.has(ex.id)) {
+        updates.set(ex.id, {
+          price: Number(it.price) || 0,
+          description: it.description || ex.description || '',
+          variants: it.variants || [],
+          imageUrl: isOwnerPhoto(ex.imageUrl) ? ex.imageUrl : String(it.imageUrl || ''),
+        });
+      } else if (!ex) {
+        freshItems.push(it);
+      }
+    }
+    if (updates.size > 0) {
+      persistProductsLocal(
+        latestProductsRef.current.map((p) => (updates.has(p.id) ? { ...p, ...updates.get(p.id)! } : p))
+      );
+      if (canUseFirestore) {
+        for (const [pid, patch] of updates) {
+          try {
+            await updateProduct(shop.id, pid, patch);
+          } catch {
+            // saved locally and on the public menu
+          }
+        }
+      }
+    }
+    items = freshItems;
+    if (items.length === 0) return;
     const addedLocal: Product[] = items.map((item, idx) => ({
       id: `prod-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
       shopId: shop.id,
@@ -802,7 +1442,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
       price: Number(item.price) || 0,
       description: item.description || '',
       variants: item.variants || [],
-      imageUrl: item.imageUrl || resolveDishPhotoClient(item.name, item.category || ''),
+      imageUrl: item.imageUrl || '',
       available: true,
       sortOrder: typeof item.sortOrder === 'number' ? item.sortOrder : idx,
       isOffer: Boolean(item.isOffer),
@@ -813,11 +1453,96 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     persistProductsLocal(merged);
     if (canUseFirestore) {
       try {
-        await addProductsBatch(shop.id, shop.ownerId, items);
+        let res: { ok: number; failed: number };
+        try {
+          res = await addProductsBatch(shop.id, shop.ownerId, items);
+        } catch (firstErr) {
+          // Most likely the shop has no Firestore document yet (local-only signup): create it, retry once.
+          if (!(await ensureFirestoreShop(shop))) throw firstErr;
+          res = await addProductsBatch(shop.id, shop.ownerId, items);
+        }
+        if (res && res.failed > 0) {
+          setImportWarn(`اتحفظ ${res.ok} صنف وتعذر حفظ ${res.failed}. ارفع الصورة تاني أو ضيفهم يدوي.`);
+        }
       } catch {
-        // persisted locally and synced to public snapshot
+        setImportWarn('تعذر حفظ الأصناف المستخرجة على حسابك. اتأكد إن إيميلك مفعّل وجرّب تاني، ولو استمرت كلمنا على واتساب.');
       }
     }
+  };
+
+  // Branch address(es) printed on an uploaded menu photo become branches automatically.
+  // A phone printed there is only stored on that branch; the ordering WhatsApp is never changed.
+  // Older auto-created branches carried the printed name and phones: clean them once for the owner.
+  useEffect(() => {
+    const cleaned = cleanAutoBranches(shop.branches);
+    if (!cleaned || cleaned === shop.branches) return;
+    const updatedShop = persistShopLocal({ branches: cleaned });
+    snapExtraRef.current = { ...snapExtraRef.current, ...updatedShop };
+    void (async () => {
+      if (canUseFirestore) {
+        try {
+          await updateShop(shop.id, { branches: cleaned });
+        } catch {
+          // kept locally and on the public snapshot
+        }
+      }
+      try {
+        await syncPublicStoreSnapshot(updatedShop, latestProductsRef.current);
+      } catch {
+        // ignore
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shop.id]);
+
+  const branchChainRef = useRef<Promise<number>>(Promise.resolve(0));
+  const handleDetectedBranches = (found: DetectedBranch[]): Promise<number> => {
+    // Pages are read in parallel; apply their branches one after another so none is lost.
+    const next = branchChainRef.current.catch(() => 0).then(() => applyDetectedBranches(found));
+    branchChainRef.current = next;
+    return next;
+  };
+  const applyDetectedBranches = async (found: DetectedBranch[]): Promise<number> => {
+    const current: Shop = { ...shop, ...snapExtraRef.current };
+    const existing = (current.branches || []).length
+      ? current.branches!
+      : current.address
+        ? [{ name: 'الفرع الرئيسي', city: current.city || '', address: current.address }]
+        : [];
+    const fresh = newBranchesOnly(existing, found);
+    if (fresh.length === 0) return 0;
+    // address only: neutral branch names, never the printed restaurant name or phones
+    const added = fresh.map((b, i) => ({
+      name: existing.length + i === 0 ? 'الفرع الرئيسي' : `الفرع ${existing.length + i + 1}`,
+      city: '',
+      address: b.address,
+    }));
+    let updates: Partial<Shop>;
+    if (existing.length === 0 && added.length === 1) {
+      updates = { address: added[0].address };
+    } else {
+      const merged = [...(current.branches || []).length ? current.branches! : existing, ...added].slice(0, 12);
+      updates = { branches: merged };
+    }
+    const updatedShop = persistShopLocal(updates);
+    if (updates.branches) setEditBranches(updates.branches);
+    if (updates.address !== undefined) {
+      setEditAddress(updates.address || '');
+    }
+    if (canUseFirestore) {
+      try {
+        await updateShop(shop.id, updates);
+      } catch {
+        // kept locally and on the public snapshot
+      }
+    }
+    snapExtraRef.current = { ...snapExtraRef.current, ...updatedShop };
+    try {
+      await syncPublicStoreSnapshot(updatedShop, latestProductsRef.current);
+    } catch {
+      // ignore
+    }
+    return added.length;
   };
 
   const buildSettingsUpdates = (): Partial<Shop> => {
@@ -829,6 +1554,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
       whatsapp: editWhatsapp.trim(),
       city: editCity.trim(),
       address: editAddress.trim(),
+      branches: editBranches
+        .map((b) => ({ ...b, name: (b.name || '').trim(), city: (b.city || '').trim(), address: (b.address || '').trim() }))
+        .filter((b) => b.name || b.address)
+        .slice(0, 12),
       menuTemplate: editTemplate,
       themeColor: editThemeColor,
       themeMode: editThemeMode,
@@ -837,8 +1566,16 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
       coverImage: editCoverImage,
       deliveryFee: parsedDeliveryFee,
       freeDelivery: Boolean(editFreeDelivery),
+      deliveryByArea: Boolean(editDeliveryByArea),
       freeDeliveryMinOrder: Math.max(0, Number(editFreeDeliveryMinOrder) || 0),
-      deliveryTime: editDeliveryTime.trim() || '30-45 دقيقة',
+      deliveryTime: editDeliveryTime.trim(),
+      deliveryGovernorate: editGovernorate,
+      deliveryAreas: editAreas
+        .map((a) => ({ name: a.name.trim(), fee: Math.max(0, Number(a.fee) || 0) }))
+        .filter((a) => a.name),
+      requireWhatsappConfirm: editRequireWa,
+      waConfirmOptOut: !editRequireWa,
+      vodafoneCashNumber: editVfc.replace(/[^0-9+]/g, '').slice(0, 20),
       enableServiceFee: Boolean(editEnableServiceFee),
       serviceFeePct: editEnableServiceFee
         ? Math.max(0, Math.min(100, Number(editServiceFeePct) || 0))
@@ -847,9 +1584,9 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
       vatPct: editEnableVat ? Math.max(0, Math.min(100, Number(editVatPct) || 0)) : 0,
       enablePackagingFee: Boolean(editEnablePackagingFee),
       packagingFee: editEnablePackagingFee ? Math.max(0, Number(editPackagingFee) || 0) : 0,
-      facebookUrl: sanitizeExternalUrl(editFacebookUrl),
-      instagramUrl: sanitizeExternalUrl(editInstagramUrl),
-      tiktokUrl: sanitizeExternalUrl(editTiktokUrl),
+      facebookUrl: normalizeSocialUrl(editFacebookUrl, 'facebook'),
+      instagramUrl: normalizeSocialUrl(editInstagramUrl, 'instagram'),
+      tiktokUrl: normalizeSocialUrl(editTiktokUrl, 'tiktok'),
       googleMapsUrl: sanitizeExternalUrl(editGoogleMapsUrl),
       ...(typeof editLatitude === 'number' &&
       typeof editLongitude === 'number' &&
@@ -892,7 +1629,16 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           // local Shop state + public snapshot already synced
         }
       }
-      await syncPublicStoreSnapshot(updatedShop, latestProductsRef.current);
+      const synced = await syncPublicStoreSnapshot(updatedShop, latestProductsRef.current);
+      if (!synced) {
+        setDesignSavedToast(
+          tx(
+            isEn,
+            'القالب اتغير لكن المنيو العام متحدثش - سجّل خروج وادخل تاني عشان يتحدث فوراً',
+            'Template changed but the public menu did not update - please log out and back in'
+          )
+        );
+      }
 
       const tplName = translateTemplateMeta(
         normalized,
@@ -975,6 +1721,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
     try {
       const updates = buildSettingsUpdates();
       const updatedShop = persistShopLocal(updates);
+      setWaKnown((updates.whatsapp || '').trim());
+      snapExtraRef.current = { ...snapExtraRef.current, ...updatedShop };
       let cloudFailed = false;
       let cloudReason = '';
       if (canUseFirestore) {
@@ -986,7 +1734,18 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           deliveryTime: updates.deliveryTime,
         };
         try {
+          await updateShop(shop.id, {
+            deliveryGovernorate: updates.deliveryGovernorate,
+            deliveryAreas: updates.deliveryAreas,
+            requireWhatsappConfirm: updates.requireWhatsappConfirm,
+            vodafoneCashNumber: updates.vodafoneCashNumber,
+          });
+        } catch (err) {
+          console.error('delivery areas cloud save failed (kept locally and on the public menu)', err);
+        }
+        try {
           await updateShop(shop.id, deliveryPatch);
+          if (updates.whatsapp) await updateShop(shop.id, { whatsapp: updates.whatsapp }).catch(() => {});
         } catch (err) {
           cloudFailed = true;
           const raw = err instanceof Error ? err.message : String(err);
@@ -1016,17 +1775,47 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
+    const socialChecks: { raw: string; platform: 'facebook' | 'instagram' | 'tiktok'; label: string }[] = [
+      { raw: editFacebookUrl, platform: 'facebook', label: 'فيسبوك' },
+      { raw: editInstagramUrl, platform: 'instagram', label: 'إنستجرام' },
+      { raw: editTiktokUrl, platform: 'tiktok', label: 'تيك توك' },
+    ];
+    const badSocial = socialChecks.find((c) => c.raw.trim() && !normalizeSocialUrl(c.raw, c.platform));
+    if (badSocial) {
+      window.alert(
+        tx(
+          isEn,
+          `رابط ${badSocial.label} مش مفهوم. اكتبه كامل زي https://www.tiktok.com/@اسمك أو @اسم الحساب بس.`,
+          `The ${badSocial.label} link is not understood. Use a full https:// link or @handle.`
+        )
+      );
+      return;
+    }
     setSavingSettings(true);
     try {
       const updates = buildSettingsUpdates();
       const updatedShop = persistShopLocal(updates);
+      setWaKnown((updates.whatsapp || '').trim());
       if (canUseFirestore) {
         try {
-          await updateShop(shop.id, updates);
+          const {
+            deliveryGovernorate: _g, deliveryAreas: _a, requireWhatsappConfirm: _r, waConfirmOptOut: _o, vodafoneCashNumber: _v, deliveryByArea: _b, branches: _br,
+            ...rulesSafe
+          } = updates;
+          await updateShop(shop.id, rulesSafe);
         } catch {
           // saved locally
         }
+        try {
+          await updateShop(shop.id, {
+            deliveryGovernorate: updates.deliveryGovernorate,
+            deliveryAreas: updates.deliveryAreas,
+            requireWhatsappConfirm: updates.requireWhatsappConfirm,
+            vodafoneCashNumber: updates.vodafoneCashNumber,
+          });
+        } catch { /* kept on the public snapshot */ }
       }
+      snapExtraRef.current = { ...snapExtraRef.current, ...updatedShop };
       await syncPublicStoreSnapshot(updatedShop, latestProductsRef.current);
       setSettingsModalOpen(false);
     } finally {
@@ -1231,7 +2020,9 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
   return (
     <div dir={isEn ? 'ltr' : 'rtl'} className="min-h-screen bg-[#F6FBF7] dark:bg-[#0F1712] pb-24">
       <div className="no-print">
-      {/* Top Sofrtek Trial / Paid Subscription Yellow Banner (#FEF9C3 matching HTML prototype) */}
+      {/* Top Sofrtek Trial / Paid Subscription Yellow Banner (#FEF9C3 matching HTML prototype).
+          Hidden for demo shops: they have no trial to count down. */}
+      {!shopAccess.isDemo && (
       <div className="bg-[#FEF9C3] border-b border-[#FACC15]/50 text-[#14201A] px-4 py-2.5">
         <div className="max-w-[560px] mx-auto flex flex-wrap items-center justify-between gap-2 text-xs font-extrabold">
           <div className="flex items-center gap-1.5 tabular-nums">
@@ -1248,8 +2039,12 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               <span>
                 {tx(
                   isEn,
-                  `تجربة مجانية - باقي ${daysRemaining} أيام`,
-                  `Free trial - ${daysRemaining} days left`
+                  hoursRemaining > 48
+                    ? `تجربة مجانية - باقي ${daysRemaining} أيام`
+                    : `تجربة مجانية - باقي ${hoursRemaining} ساعة`,
+                  hoursRemaining > 48
+                    ? `Free trial - ${daysRemaining} days left`
+                    : `Free trial - ${hoursRemaining} hours left`
                 )}
               </span>
             )}
@@ -1289,6 +2084,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           </div>
         </div>
       </div>
+      )}
 
       {/* 1-Day Expiration Urgent Alert */}
       {shopAccess.isExpiringSoon && (
@@ -1296,8 +2092,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           <span>
             {tx(
               isEn,
-              'باقي يوم واحد، فعل دلوقتي عشان المنيو ميوقفش',
-              'Only 1 day left! Activate now so your menu stays live'
+              'باقي أقل من ٢٤ ساعة، فعّل دلوقتي عشان المنيو ميوقفش',
+              'Less than 24 hours left! Activate now so your menu stays live'
             )}
           </span>
           <button
@@ -1317,7 +2113,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             <button
               type="button"
               onClick={() => setDrawerOpen(true)}
-              className="sf-btn min-h-[44px] w-11 px-0"
+              className="sf-btn sf-icon-btn-lg"
               aria-label={tx(isEn, 'القائمة', 'Menu')}
             >
               <Menu className="w-5 h-5" />
@@ -1355,7 +2151,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             <button
               type="button"
               onClick={() => setBellOpen((prev) => !prev)}
-              className="sf-btn min-h-[44px] w-11 px-0 relative"
+              className="sf-btn sf-icon-btn-lg relative"
               aria-label={tx(isEn, 'الإشعارات', 'Notifications')}
             >
               <Bell className="w-5 h-5" />
@@ -1451,8 +2247,29 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               <Settings className="w-4 h-4" />
               <span>{tx(isEn, 'التوصيل والقالب', 'Settings')}</span>
             </button>
+            <button
+              type="button"
+              onClick={onOpenStorefront}
+              className="sf-btn-primary min-h-[42px] px-4 text-xs font-black"
+            >
+              <span>{tx(isEn, '👁 عرض المنيو', '👁 View Menu')}</span>
+            </button>
           </div>
         </div>
+
+        {!hasWhatsapp && (
+          <div className="rounded-2xl border border-[#FCD34D] bg-[#FEF3C7] p-3.5 space-y-2">
+            <div className="text-sm font-black text-[#92400E]">
+              {tx(isEn, 'ضيف رقم واتساب المطعم عشان الطلبات توصلك وتتأكد', 'Add your restaurant WhatsApp number so orders reach you and get confirmed')}
+            </div>
+            <p className="text-xs font-bold text-[#92400E]">
+              {tx(isEn, 'من غير رقم واتساب، الطلب بيتسجل بس مفيش رسالة بتروحلك على واتساب. ضيف الرقم من إعدادات المتجر.', 'Without a WhatsApp number, orders are saved but no WhatsApp message reaches you. Add it in settings.')}
+            </p>
+            <button type="button" onClick={() => setSettingsModalOpen(true)} className="sf-btn-primary min-h-[40px] px-4 text-xs">
+              {tx(isEn, 'إضافة رقم الواتساب', 'Add WhatsApp number')}
+            </button>
+          </div>
+        )}
 
         {/* QR & Direct Menu Link Card + Yellow Cashier POS Button (exact Sofrtek `dash()` rhythm) */}
         <div className="sf-card space-y-3">
@@ -1514,6 +2331,13 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               </div>
               <button
                 type="button"
+                onClick={() => void downloadQrPosterPdf(menuUrl, shop.nameAr || shop.nameEn || '', `${shop.storeSlug || 'menu'}-qr-print.pdf`)}
+                className="sf-btn-primary w-full min-h-[42px] text-xs sm:text-sm"
+              >
+                {tx(isEn, '📄 تحميل QR PDF جاهز للطباعة', 'Print-ready QR PDF')}
+              </button>
+              <button
+                type="button"
                 onClick={onOpenStorefront}
                 className="sf-btn w-full min-h-[42px] text-sm"
               >
@@ -1540,6 +2364,13 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               >
                 {tx(isEn, 'الكاشير', 'Cashier POS')}
               </button>
+              <button
+                type="button"
+                onClick={() => setInventoryModalOpen(true)}
+                className="sf-btn w-full min-h-[42px] text-sm"
+              >
+                {tx(isEn, 'المخزون والوصفات', 'Inventory & Recipes')}
+              </button>
             </div>
           </div>
         </div>
@@ -1553,7 +2384,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               {tx(isEn, 'طلبات اليوم', "Today's Orders")}
             </span>
             <h2 className="text-2xl font-extrabold text-[#14201A] dark:text-[#E8F2EB] tabular-nums">
-              {orders.length}
+              {todayOrdersCount}
             </h2>
           </div>
 
@@ -1577,6 +2408,54 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
           <h2 className="text-2xl font-extrabold text-[#14201A] dark:text-[#E8F2EB] tabular-nums">
             {activeProductsCount}
           </h2>
+        </div>
+
+        {/* Menu analytics: opens vs orders */}
+        <div
+          onClick={() => setAnalyticsModalOpen(true)}
+          className="sf-card cursor-pointer hover:border-[#15803D] transition-colors space-y-2.5"
+        >
+          <div className="flex items-center justify-between">
+            <b className="text-base font-extrabold">{tx(isEn, 'إحصائيات المنيو', 'Menu Analytics')}</b>
+            <span className="text-xs font-extrabold text-[#15803D] dark:text-[#4ADE80]">
+              {tx(isEn, 'التفاصيل', 'Details')}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div className="rounded-2xl bg-[#F6FBF7] dark:bg-[#0F1712] border border-[#CFE3D5] dark:border-[#2C3D32] p-3 space-y-1">
+              <span className="text-[11px] font-semibold text-[#4B5B52] dark:text-[#A3B5AA]">
+                {tx(isEn, 'فتحوا المنيو النهاردة', 'Menu opens today')}
+              </span>
+              <div className="text-2xl font-extrabold text-[#14201A] dark:text-[#E8F2EB] tabular-nums">
+                {analyticsView ? analyticsView.sums.today.views : '—'}
+              </div>
+            </div>
+            <div className="rounded-2xl bg-[#DCFCE7] dark:bg-[#173323] p-3 space-y-1">
+              <span className="text-[11px] font-semibold text-[#14532D] dark:text-[#BBF7D0]">
+                {tx(isEn, 'طلبوا من المنيو النهاردة', 'Menu orders today')}
+              </span>
+              <div className="text-2xl font-extrabold text-[#15803D] dark:text-[#4ADE80] tabular-nums">
+                {analyticsView ? analyticsView.sums.today.orders : '—'}
+              </div>
+            </div>
+          </div>
+          <div className="text-xs font-bold text-[#4B5B52] dark:text-[#A3B5AA] tabular-nums">
+            {analytics
+              ? tx(
+                  isEn,
+                  `آخر ٧ أيام: ${analytics.sums.d7.views} فتحوا المنيو · ${analytics.sums.d7.orders} طلب`,
+                  `Last 7 days: ${analytics.sums.d7.views} menu opens · ${analytics.sums.d7.orders} orders`
+                )
+              : analyticsBusy
+                ? tx(isEn, 'بنحسب الأرقام…', 'Loading the numbers…')
+                : analyticsError
+                  ? tx(
+                      isEn,
+                      'الأرقام مش متاحة دلوقتي · اضغط للتفاصيل',
+                      'Numbers unavailable right now · tap for details'
+                    )
+                  : tx(isEn, 'اضغط لعرض الأرقام', 'Tap to see the numbers')}
+          </div>
         </div>
 
         {/* Category Breakdown Horizontal Bar Chart */}
@@ -1942,10 +2821,10 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
             </div>
             <div>
               <div className="font-extrabold text-sm">
-                {tx(isEn, 'التوصيل والروابط وإعلانات Google', 'Delivery, Social Links, Maps & Google Ads')}
+                {tx(isEn, '🚚 سعر التوصيل ومناطق التوصيل والروابط', 'Delivery fee, delivery areas & links')}
               </div>
               <div className="text-xs font-semibold text-[#4B5B52] dark:text-[#A3B5AA]">
-                {tx(isEn, 'سعر التوصيل، فيسبوك وإنستجرام وتيك توك، خرائط جوجل، وتتبع Google Ads', 'Delivery fees, Facebook/IG/TikTok, Google Maps location & Ads conversion')}
+                {tx(isEn, 'اضغط هنا لتغيير سعر التوصيل وإضافة المناطق (وفيسبوك وإنستجرام وخرائط جوجل)', 'Tap to set delivery fee, add areas, social links and Maps')}
               </div>
             </div>
           </button>
@@ -2236,6 +3115,28 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                   type="button"
                   onClick={() => {
                     setDrawerOpen(false);
+                    setAnalyticsModalOpen(true);
+                  }}
+                  className="sf-btn w-full justify-start"
+                >
+                  <TrendingUp className="w-4 h-4 text-[#15803D]" />
+                  {tx(isEn, 'إحصائيات المنيو', 'Menu Analytics')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDrawerOpen(false);
+                    setInventoryModalOpen(true);
+                  }}
+                  className="sf-btn w-full justify-start"
+                >
+                  <Boxes className="w-4 h-4 text-[#15803D]" />
+                  {tx(isEn, 'المخزون والوصفات', 'Inventory & Recipes')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDrawerOpen(false);
                     setSettingsModalOpen(true);
                   }}
                   className="sf-btn w-full justify-start"
@@ -2382,21 +3283,119 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                   </button>
                 </div>
 
+                <div className="rounded-xl border border-dashed border-[#86EFAC] bg-white/70 dark:bg-[#18231C] p-3 space-y-2">
+                  <div className="text-sm font-black text-[#14532D] dark:text-[#BBF7D0]">
+                    {tx(isEn, 'ارفع صور أكلك الحقيقية', 'Upload your real food photos')}
+                  </div>
+                  <p className="text-xs font-bold text-[#3F6B4F] dark:text-[#9FC9AE]">
+                    {tx(isEn, 'ارفع كل الصور مرة واحدة والمنصة تحط كل صورة على الصنف الصح. تقدر تصحح أي صورة بإيدك.', 'Upload all photos at once and each one is matched to its menu item. You can fix any match by hand.')}
+                  </p>
+                  <input
+                    ref={dishPhotosInputRef}
+                    type="file"
+                    accept="image/*"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => void handlePickDishPhotos(e.target.files)}
+                  />
+                  <button
+                    type="button"
+                    disabled={matchBusy}
+                    onClick={() => dishPhotosInputRef.current?.click()}
+                    className="sf-btn-primary min-h-[42px] w-full px-4 text-sm"
+                  >
+                    {matchBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <ImagePlus className="w-4 h-4" />}
+                    {tx(isEn, 'اختار صور الأكل', 'Choose food photos')}
+                  </button>
+                  {matchMsg && (
+                    <div className="rounded-lg bg-[#F0FDF4] dark:bg-[#173323] px-3 py-2 text-sm font-extrabold text-[#14532D] dark:text-[#BBF7D0]">{matchMsg}</div>
+                  )}
+                  {matchRows.length > 0 && (
+                    <div className="space-y-2">
+                      {matchRows.map((r) => (
+                        <div key={r.key} className="flex items-center gap-2 rounded-xl border border-[#CFE3D5] dark:border-[#2C3D32] p-2">
+                          <img src={r.url} alt="" className="w-16 h-16 rounded-lg object-cover shrink-0" />
+                          <div className="flex-1 min-w-0 space-y-1">
+                            <select
+                              value={r.itemId}
+                              onChange={(e) => setMatchRows((rows) => rows.map((x) => (x.key === r.key ? { ...x, itemId: e.target.value } : x)))}
+                              className="w-full rounded-lg border border-[#CFE3D5] dark:border-[#2C3D32] bg-white dark:bg-[#18231C] px-2 py-2 text-sm font-bold"
+                            >
+                              <option value="">{tx(isEn, 'مش مربوطة بصنف', 'Not linked')}</option>
+                              {products.map((p) => (
+                                <option key={p.id} value={p.id}>{p.name}</option>
+                              ))}
+                            </select>
+                            <div className="text-[11px] font-bold text-[#6B7F72]">
+                              {r.itemId
+                                ? r.confidence >= 0.75
+                                  ? tx(isEn, 'ربط واثق ✅', 'Confident match ✅')
+                                  : tx(isEn, 'راجع الربط ده', 'Please check this match')
+                                : tx(isEn, 'ما لقيناش صنف مناسب، اختار بإيدك', 'No match found, pick manually')}
+                              {r.label ? ` · ${r.label}` : ''}
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                      <button
+                        type="button"
+                        disabled={matchBusy}
+                        onClick={() => void handleApplyMatchedPhotos()}
+                        className="sf-btn-primary min-h-[44px] w-full px-4 text-sm"
+                      >
+                        {tx(isEn, 'تطبيق الصور على الأصناف', 'Apply photos to items')}
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {(aiMessage || aiBusy) && (
+                  <div className="w-full rounded-xl bg-[#FFFFFF] dark:bg-[#18231C] border border-[#86EFAC] px-3 py-2 text-sm font-extrabold text-[#14532D] dark:text-[#BBF7D0] flex items-center gap-2">
+                    {aiBusy && <Loader2 className="w-4 h-4 animate-spin shrink-0" />}
+                    <span>{aiMessage}</span>
+                  </div>
+                )}
+
+                <div className="w-full rounded-xl border border-[#FCA5A5] bg-[#FEF2F2] dark:bg-[#2A1515] p-3 space-y-2">
+                  <button
+                    type="button"
+                    data-testid="replace-menu-btn"
+                    className="sf-btn min-h-[40px] px-3 text-xs font-extrabold"
+                    onClick={() => {
+                      const cur = latestProductsRef.current;
+                      if (!window.confirm(`هيتم مسح ${cur.length} صنف قديم واستبدالهم بالمنيو الجديد اللي هترفعه (الطلبات والفروع والحساب مش هيتغيروا). هننزل نسخة احتياطية من الأصناف القديمة الأول. تكمل؟`)) return;
+                      try {
+                        const blob = new Blob([JSON.stringify(cur, null, 2)], { type: 'application/json' });
+                        const a = document.createElement('a');
+                        a.href = URL.createObjectURL(blob);
+                        a.download = `menu-backup-${shop.storeSlug || shop.id}-${Date.now()}.json`;
+                        a.click();
+                      } catch {
+                        // localStorage backup is still written on replace
+                      }
+                      replaceMenuPendingRef.current = true;
+                      setReplaceMenuArmed(true);
+                    }}
+                  >
+                    استبدال المنيو بالكامل
+                  </button>
+                  {replaceMenuArmed && (
+                    <p className="text-xs font-extrabold text-[#991B1B]">
+                      جاهز: ارفع صور المنيو الجديدة تحت وهيتم مسح القديم واستبداله. الصور اللي رفعتها بنفسك بتفضل على نفس الصنف.
+                    </p>
+                  )}
+                </div>
                 <MultiMenuUploader
                   compact
                   businessName={shop.nameAr}
                   language={shop.menuLanguage || 'العربية'}
                   isEn={isEn}
                   onExtractedChunk={handleExtractedProductsChunk}
+                  onBranchesDetected={handleDetectedBranches}
                 />
 
                 <MenuTextPaste isEn={isEn} onAdd={handleExtractedProductsChunk} />
 
-                {aiMessage && (
-                  <div className="w-full text-xs font-extrabold text-[#14532D] dark:text-[#BBF7D0]">
-                    {aiMessage}
-                  </div>
-                )}
               </div>
 
               {/* Unlimited Categories Manager */}
@@ -2625,9 +3624,32 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               </form>
 
               {/* Products List */}
+              {importWarn && (
+                <p className="text-sm font-bold text-red-700 bg-red-50 border border-red-200 rounded-xl p-3 mb-2" data-testid="import-warn">
+                  {importWarn}
+                </p>
+              )}
               <div className="space-y-2">
                 {sortedProducts.length === 0 ? (
                   <p className="text-center text-sm font-bold text-[#4B5B52] py-6">
+                    {restoreInfo && (
+                      <span className="block mb-2">
+                        <button
+                          type="button"
+                          data-testid="restore-published-btn"
+                          disabled={restoreInfo.busy}
+                          className="sf-btn min-h-[40px] px-3 text-xs font-extrabold"
+                          onClick={async () => {
+                            setRestoreInfo({ ...restoreInfo, busy: true, err: '' });
+                            const done = await restoreFromPublished();
+                            if (!done) setRestoreInfo((p) => (p ? { ...p, busy: false } : p));
+                          }}
+                        >
+                          {restoreInfo.busy ? 'جاري استرجاع المنيو...' : `استرجاع ${restoreInfo.count} صنف من المنيو المنشور`}
+                        </button>
+                        {restoreInfo.err && <span className="block text-xs text-red-600 mt-1">{restoreInfo.err}</span>}
+                      </span>
+                    )}
                     {tx(isEn, 'لا توجد أصناف مضافة حتى الآن.', 'No items added yet.')}
                   </p>
                 ) : (
@@ -2639,9 +3661,9 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                         key={p.id}
                         className="bg-[#F6FBF7] dark:bg-[#0F1712] rounded-2xl p-3 text-xs space-y-2.5 border border-[#CFE3D5] dark:border-[#2C3D32]"
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <div className="relative w-11 h-11 rounded-xl bg-[#FFFFFF] dark:bg-[#18231C] flex items-center justify-center shrink-0 overflow-hidden border border-[#CFE3D5] dark:border-[#2C3D32]">
+                        <div className="flex flex-col gap-2.5">
+                          <div className="flex items-start gap-3 min-w-0">
+                            <div className="relative w-14 h-14 rounded-xl bg-[#FFFFFF] dark:bg-[#18231C] flex items-center justify-center shrink-0 overflow-hidden border border-[#CFE3D5] dark:border-[#2C3D32]">
                               {p.imageUrl ? (
                                 <img loading="lazy" decoding="async"
                                   src={p.imageUrl}
@@ -2656,14 +3678,14 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                                 <img loading="lazy" decoding="async"
                                   src={shop.logoUrl}
                                   alt={tx(isEn, 'شعار', 'Logo')}
-                                  className="w-4 h-4 rounded-full object-cover border border-white absolute top-0.5 right-0.5 bg-white"
+                                  className="w-3.5 h-3.5 rounded-full object-cover border border-white absolute top-0.5 right-0.5 bg-white"
                                 />
                               )}
                             </div>
-                            <div className="min-w-0 space-y-0.5">
-                              <div className="font-extrabold truncate">{p.name}</div>
-                              <div className="text-[#4B5B52] dark:text-[#A3B5AA] font-semibold">
-                                {p.category} · {formatMoney(p.price, shop.country)}
+                            <div className="flex-1 min-w-0 space-y-1">
+                              <div className="font-extrabold text-sm leading-snug break-words">{p.name}</div>
+                              <div className="text-[#4B5B52] dark:text-[#A3B5AA] font-semibold text-xs leading-relaxed break-words">
+                                {p.category} · <span className="whitespace-nowrap tabular-nums">{formatMoney(p.price, shop.country)}</span>
                                 {p.isOffer && p.originalPrice
                                   ? tx(isEn, ` (بدلاً من ${p.originalPrice})`, ` (was ${p.originalPrice})`)
                                   : ''}
@@ -2688,7 +3710,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                               )}
                             </div>
                           </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
+                          <div className="flex items-center gap-2 flex-wrap w-full">
                             <button
                               type="button"
                               onClick={() => startEditProduct(p)}
@@ -2762,7 +3784,13 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                                       if (!f) return;
                                       setEditProdImageBusy(true);
                                       try {
-                                        setEditProdImage(await compressProductPhotoFile(f));
+                                        try {
+                                          // High-quality path: permanent media URL (up to 1600px).
+                                          setEditProdImage(await uploadDishPhotoHQ(f));
+                                        } catch {
+                                          // Fallback: small Firestore data URL (legacy behaviour).
+                                          setEditProdImage(await compressProductPhotoFile(f));
+                                        }
                                       } catch (err) {
                                         window.alert(err instanceof Error ? err.message : 'تعذر معالجة الصورة');
                                       } finally {
@@ -2925,6 +3953,47 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                     className="sf-inp min-h-[42px] text-xs"
                   />
                 </div>
+                <div className="flex items-center gap-3">
+                  <div className="w-14 h-14 rounded-xl overflow-hidden border border-[#86EFAC] dark:border-[#2C3D32] bg-white flex items-center justify-center shrink-0">
+                    {offerImage ? (
+                      <img src={offerImage} alt="" referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                    ) : (
+                      <ImagePlus className="w-5 h-5 text-[#15803D]" />
+                    )}
+                  </div>
+                  <label className="sf-btn min-h-[38px] px-3 text-xs cursor-pointer inline-flex items-center">
+                    {offerImageBusy
+                      ? tx(isEn, 'جاري رفع الصورة...', 'Uploading photo...')
+                      : tx(isEn, 'صورة العرض (اختياري)', 'Offer photo (optional)')}
+                    <input
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={async (e) => {
+                        const f = e.target.files?.[0];
+                        e.target.value = '';
+                        if (!f) return;
+                        setOfferImageBusy(true);
+                        try {
+                          try {
+                            setOfferImage(await uploadDishPhotoHQ(f));
+                          } catch {
+                            setOfferImage(await compressProductPhotoFile(f));
+                          }
+                        } catch (err) {
+                          window.alert(err instanceof Error ? err.message : 'تعذر معالجة الصورة');
+                        } finally {
+                          setOfferImageBusy(false);
+                        }
+                      }}
+                    />
+                  </label>
+                  {offerImage && (
+                    <button type="button" onClick={() => setOfferImage('')} className="sf-btn min-h-[38px] px-3 text-xs">
+                      {tx(isEn, 'إزالة الصورة', 'Remove photo')}
+                    </button>
+                  )}
+                </div>
                 <button
                   type="submit"
                   disabled={addingOffer}
@@ -2937,14 +4006,96 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                 </button>
               </form>
 
-              <div className="space-y-2">
-                <div className="font-extrabold text-sm">
+              <div className="rounded-2xl border border-dashed border-[#15803D]/60 bg-white/60 dark:bg-[#0F1712]/60 p-3.5 space-y-2.5">
+                <div className="font-extrabold text-sm flex items-center gap-1.5 text-[#14532D] dark:text-[#BBF7D0]">
+                  <ImagePlus className="w-4 h-4 text-[#15803D]" />
+                  {tx(isEn, 'ارفع صور العروض وهتتضاف لوحدها', 'Upload offer photos, they are added automatically')}
+                </div>
+                <div className="text-[11px] font-bold text-[#4B5B52] dark:text-[#A3B5AA]">
                   {tx(
                     isEn,
-                    `العروض النشطة حالياً (${offerProducts.length})`,
-                    `Active Offers (${offerProducts.length})`
+                    'اختار صورة أو كذا صورة لعروضك (زي صورة المنيو بالظبط): كل صورة تتقرا وتتحول لعرض بالسعر والوصف بالترتيب، وبنحطله صورة أكل حقيقية (فوتوغرافيا) من محتوياته تلقائياً. ولو عندك صورة لأكلك من مطبخك تقدر ترفعها لأي عرض من زرار الصورة جنبه وهي اللي تظهر.',
+                    'Pick one or several offer photos (just like menu photos): each is read and turned into an offer with price and description, in order, and we set a real food photograph matching its contents automatically. If you have a photo of your own food, set it on any offer with the photo button next to it and it is the one shown.'
                   )}
                 </div>
+                <label className="sf-btn-primary min-h-[40px] px-4 text-xs cursor-pointer inline-flex items-center gap-1.5 w-fit disabled:opacity-40">
+                  {offerAiBusy ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      {tx(isEn, `جاري قراءة صورة ${Math.min(offerAiBusy.done + 1, offerAiBusy.total)} من ${offerAiBusy.total}...`, `Reading photo ${Math.min(offerAiBusy.done + 1, offerAiBusy.total)} of ${offerAiBusy.total}...`)}
+                    </>
+                  ) : (
+                    <>
+                      <ImagePlus className="w-4 h-4" />
+                      {tx(isEn, 'اختار صور العروض', 'Choose offer photos')}
+                    </>
+                  )}
+                  <input
+                    type="file"
+                    accept="image/*"
+                    multiple
+                    className="hidden"
+                    disabled={Boolean(offerAiBusy)}
+                    onChange={(e) => {
+                      const fs = Array.from(e.target.files || []);
+                      e.target.value = '';
+                      if (fs.length) void handleOfferPhotoFiles(fs);
+                    }}
+                  />
+                </label>
+                {offerAiNote && (
+                  <div className="text-[11px] font-extrabold text-[#15803D] dark:text-[#BBF7D0]">{offerAiNote}</div>
+                )}
+              </div>
+
+              <OfferTextPaste isEn={isEn} onAdd={handleExtractedOffersChunk} />
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="font-extrabold text-sm">
+                    {tx(
+                      isEn,
+                      `العروض النشطة حالياً (${offerProducts.length})`,
+                      `Active Offers (${offerProducts.length})`
+                    )}
+                  </div>
+                  {offerProducts.length > 0 && (
+                    <label className="sf-btn min-h-[36px] px-3 text-xs cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-40">
+                      {offerBulkBusy ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          {tx(isEn, `جاري رفع ${offerBulkBusy.done} من ${offerBulkBusy.total}...`, `Uploading ${offerBulkBusy.done}/${offerBulkBusy.total}...`)}
+                        </>
+                      ) : (
+                        <>
+                          <ImagePlus className="w-4 h-4" />
+                          {tx(isEn, 'رفع صور للعروض بالترتيب', 'Upload offer photos in order')}
+                        </>
+                      )}
+                      <input
+                        type="file"
+                        accept="image/*"
+                        multiple
+                        className="hidden"
+                        disabled={Boolean(offerBulkBusy)}
+                        onChange={(e) => {
+                          const fs = Array.from(e.target.files || []);
+                          e.target.value = '';
+                          if (fs.length) void handleBulkOfferPhotos(fs);
+                        }}
+                      />
+                    </label>
+                  )}
+                </div>
+                {offerProducts.length > 0 && (
+                  <div className="text-[11px] font-bold text-[#4B5B52] dark:text-[#A3B5AA]">
+                    {tx(
+                      isEn,
+                      'لو رفعت كذا صورة مرة واحدة: أول صورة تروح لأول عرض في القايمة، والتانية للي بعده وهكذا. وتقدر تغير صورة أي عرض لوحده من زرار الصورة جنبه.',
+                      'With several photos at once: the first photo goes to the first offer in the list, the second to the next, and so on. You can replace any single offer photo with its own button.'
+                    )}
+                  </div>
+                )}
                 {offerProducts.length === 0 ? (
                   <div className="text-center text-xs font-bold text-[#4B5B52] py-4 bg-[#F6FBF7] dark:bg-[#0F1712] rounded-2xl border border-[#CFE3D5] dark:border-[#2C3D32]">
                     {tx(
@@ -2977,13 +4128,32 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                           </span>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => void handleToggleProductOffer(p)}
-                        className="sf-btn min-h-[36px] px-3 text-xs shrink-0"
-                      >
-                        {tx(isEn, 'إيقاف العرض', 'Disable Offer')}
-                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <label className="sf-btn min-h-[36px] px-2.5 text-xs cursor-pointer inline-flex items-center" title={tx(isEn, 'تغيير صورة العرض', 'Change offer photo')}>
+                          {offerPhotoBusyId === p.id ? (
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                          ) : (
+                            <ImagePlus className="w-4 h-4" />
+                          )}
+                          <input
+                            type="file"
+                            accept="image/*"
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              e.target.value = '';
+                              if (f) void handleSetOfferPhoto(p, f);
+                            }}
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleProductOffer(p)}
+                          className="sf-btn min-h-[36px] px-3 text-xs shrink-0"
+                        >
+                          {tx(isEn, 'إيقاف العرض', 'Disable Offer')}
+                        </button>
+                      </div>
                     </div>
                   ))
                 )}
@@ -3043,9 +4213,9 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
               <button
                 type="button"
                 onClick={() => setSettingsModalOpen(false)}
-                className="sf-btn min-h-[36px] w-9 px-0"
+                className="sf-btn min-h-[40px] w-10 px-0 shrink-0"
               >
-                <X className="w-4 h-4" />
+                <X className="w-5 h-5 shrink-0" />
               </button>
             </div>
 
@@ -3146,6 +4316,143 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                   )}
                   className="sf-inp min-h-[42px] text-sm tabular-nums"
                 />
+              </div>
+
+              {/* Delivery fee by area */}
+              <div className="rounded-2xl border border-[#86EFAC] dark:border-[#2C3D32] bg-[#FFFFFF] dark:bg-[#18231C] p-3 space-y-2.5">
+                <div className="font-extrabold text-sm text-[#14532D] dark:text-[#BBF7D0]">
+                  {tx(isEn, 'سعر التوصيل حسب المنطقة', 'Delivery fee by area')}
+                </div>
+                <label className="flex items-center gap-2 rounded-xl bg-[#DCFCE7] dark:bg-[#173323] px-3 py-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={editDeliveryByArea}
+                    onChange={(e) => setEditDeliveryByArea(e.target.checked)}
+                    className="w-4 h-4 accent-[#15803D]"
+                  />
+                  <span className="text-xs font-extrabold">
+                    {tx(isEn, 'سعر التوصيل على حسب المنطقة (من غير سعر ثابت)', 'Delivery fee depends on the area (no fixed fee)')}
+                  </span>
+                </label>
+                <p className="text-[11px] font-semibold opacity-70">
+                  {tx(isEn, 'اختار المحافظة وهتظهر المناطق اللي حواليك، حدد سعر كل منطقة. العميل هيختار منطقته وقت الطلب والسعر يتغير لوحده. لو مفيش مناطق مضافة هيتحسب السعر العادي فوق.', 'Pick your governorate, set a price per area. Customers choose their area at checkout. With no areas the normal fee above applies.')}
+                </p>
+                <select
+                  value={editGovernorate}
+                  onChange={(e) => setEditGovernorate(e.target.value)}
+                  className="sf-inp min-h-[42px] text-sm"
+                >
+                  <option value="">{tx(isEn, 'اختر المحافظة', 'Choose governorate')}</option>
+                  {EGYPT_GOVERNORATES.map((g) => (
+                    <option key={g} value={g}>{g}</option>
+                  ))}
+                </select>
+                {editGovernorate && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {(EGYPT_AREAS[editGovernorate] || [])
+                      .filter((n) => !editAreas.some((a) => a.name === n))
+                      .map((n) => (
+                        <button
+                          key={n}
+                          type="button"
+                          onClick={() => setEditAreas((prev) => [...prev, { name: n, fee: String(Number(editDeliveryFee) || 0) }])}
+                          className="sf-chip px-2.5 py-1 text-xs"
+                        >
+                          + {n}
+                        </button>
+                      ))}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const names = EGYPT_AREAS[editGovernorate] || [];
+                        setEditAreas((prev) => [
+                          ...prev,
+                          ...names.filter((n) => !prev.some((a) => a.name === n)).map((n) => ({ name: n, fee: String(Number(editDeliveryFee) || 0) })),
+                        ]);
+                      }}
+                      className="sf-chip-on px-2.5 py-1 text-xs"
+                    >
+                      {tx(isEn, 'إضافة كل المناطق', 'Add all areas')}
+                    </button>
+                  </div>
+                )}
+                {editAreas.length > 0 && (
+                  <div className="space-y-1.5">
+                    {editAreas.map((a, i) => (
+                      <div key={a.name + i} className="flex items-center gap-2">
+                        <div className="flex-1 text-sm font-bold">{a.name}</div>
+                        <input
+                          type="number"
+                          min={0}
+                          value={a.fee}
+                          onChange={(e) =>
+                            setEditAreas((prev) => prev.map((x, j) => (j === i ? { ...x, fee: e.target.value } : x)))
+                          }
+                          className="sf-inp w-24 min-h-[38px] text-sm tabular-nums"
+                          placeholder="0"
+                        />
+                        <span className="text-xs font-bold opacity-70">{tx(isEn, 'جنيه', 'EGP')}</span>
+                        <button
+                          type="button"
+                          onClick={() => setEditAreas((prev) => prev.filter((_, j) => j !== i))}
+                          className="w-8 h-8 rounded-lg bg-[#FEE2E2] text-[#B91C1C] font-black text-sm"
+                          aria-label="remove"
+                        >
+                          ×
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={newAreaName}
+                    onChange={(e) => setNewAreaName(e.target.value)}
+                    placeholder={tx(isEn, 'منطقة تانية (اكتب اسمها)', 'Another area (type name)')}
+                    className="sf-inp min-h-[38px] text-sm flex-1"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const n = newAreaName.trim();
+                      if (!n || editAreas.some((a) => a.name === n)) return;
+                      setEditAreas((prev) => [...prev, { name: n, fee: String(Number(editDeliveryFee) || 0) }]);
+                      setNewAreaName('');
+                    }}
+                    className="sf-btn-mint px-3 text-xs"
+                  >
+                    {tx(isEn, 'إضافة', 'Add')}
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setEditRequireWa((v) => !v)}
+                className={`w-full px-3 py-2.5 rounded-xl text-xs font-extrabold text-start transition-colors ${
+                  editRequireWa ? 'bg-[#15803D] text-white' : 'bg-[#FFFFFF] dark:bg-[#18231C] border border-[#CFE3D5] dark:border-[#2C3D32]'
+                }`}
+              >
+                {tx(isEn, 'تأكيد الطلب بعد ما العميل يبعت رسالة الواتساب (واتساب بيفتح تلقائي دايماً لو في رقم)', 'Confirm the order after the WhatsApp message is sent (WhatsApp always opens automatically when a number is set)')}: {editRequireWa ? 'ON' : 'OFF'}
+              </button>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-extrabold">
+                  {tx(isEn, 'رقم فودافون كاش (يظهر للعميل لما يختار الدفع بفودافون كاش)', 'Vodafone Cash number (shown to customers who pay by Vodafone Cash)')}
+                </label>
+                <input
+                  type="tel"
+                  inputMode="tel"
+                  dir="ltr"
+                  value={editVfc}
+                  onChange={(e) => setEditVfc(e.target.value)}
+                  placeholder="01xxxxxxxxx"
+                  className="sf-inp"
+                />
+                <p className="text-[11px] font-semibold opacity-70">
+                  {tx(isEn, 'طلبات فودافون كاش بتفضل "في انتظار الدفع" لحد ما تدوس تأكيد بعد ما الفلوس توصلك.', 'Vodafone Cash orders stay "awaiting payment" until you confirm the money arrived.')}
+                </p>
               </div>
 
               <button
@@ -3291,9 +4598,14 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                   dir="ltr"
                   value={editWhatsapp}
                   onChange={(e) => setEditWhatsapp(e.target.value)}
-                  placeholder={SUPPORT_CONTACT.WHATSAPP_NUMBER}
+                  placeholder="01xxxxxxxxx"
                   className="sf-inp"
                 />
+                {!editWhatsapp.trim() && (
+                  <p className="text-[11px] font-bold mt-1 text-[#B45309]">
+                    {tx(isEn, 'ضيف رقم واتساب مطعمك هنا عشان الطلبات توصلك.', 'Add your restaurant WhatsApp number so orders reach you.')}
+                  </p>
+                )}
               </div>
               <div>
                 <label className="block text-xs font-bold mb-1">
@@ -3572,7 +4884,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                     {tx(isEn, 'رابط صفحة Facebook', 'Facebook URL')}
                   </label>
                   <input
-                    type="url"
+                    type="text"
+                    inputMode="url"
                     dir="ltr"
                     value={editFacebookUrl}
                     onChange={(e) => setEditFacebookUrl(e.target.value)}
@@ -3585,7 +4898,8 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                     {tx(isEn, 'رابط حساب Instagram', 'Instagram URL')}
                   </label>
                   <input
-                    type="url"
+                    type="text"
+                    inputMode="url"
                     dir="ltr"
                     value={editInstagramUrl}
                     onChange={(e) => setEditInstagramUrl(e.target.value)}
@@ -3598,13 +4912,70 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                     {tx(isEn, 'رابط حساب TikTok', 'TikTok URL')}
                   </label>
                   <input
-                    type="url"
+                    type="text"
+                    inputMode="url"
                     dir="ltr"
                     value={editTiktokUrl}
                     onChange={(e) => setEditTiktokUrl(e.target.value)}
-                    placeholder="https://tiktok.com/@youraccount"
+                    placeholder="https://www.tiktok.com/@youraccount"
                     className="sf-inp min-h-[40px] text-xs"
                   />
+                  <div className="text-[10px] font-bold opacity-70 mt-1">
+                    {tx(isEn, 'اكتب اللينك كامل أو @اسم الحساب', 'Full link or @handle')}
+                  </div>
+                </div>
+              </div>
+              <div className="pt-2 border-t border-[#CFE3D5] dark:border-[#2C3D32] space-y-2" data-testid="branches-editor">
+                <div className="font-extrabold text-xs text-[#14532D] dark:text-[#BBF7D0]">
+                  {tx(isEn, 'الفروع (تظهر للزبون في المنيو)', 'Branches (shown to customers on the menu)')}
+                </div>
+                {editBranches.map((b, i) => (
+                  <div key={i} className="rounded-xl border border-[#CFE3D5] dark:border-[#2C3D32] p-2 space-y-1.5">
+                    <div className="flex gap-1.5">
+                      <input
+                        value={b.name || ''}
+                        onChange={(e) => setEditBranches((prev) => prev.map((x, j) => (j === i ? { ...x, name: e.target.value } : x)))}
+                        placeholder={tx(isEn, 'اسم الفرع', 'Branch name')}
+                        className="sf-inp min-h-[40px] text-xs flex-1"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setEditBranches((prev) => prev.filter((_, j) => j !== i))}
+                        className="px-3 rounded-lg border border-red-300 text-red-600 text-xs font-extrabold"
+                      >
+                        {tx(isEn, 'حذف', 'Remove')}
+                      </button>
+                    </div>
+                    <input
+                      value={b.city || ''}
+                      onChange={(e) => setEditBranches((prev) => prev.map((x, j) => (j === i ? { ...x, city: e.target.value } : x)))}
+                      placeholder={tx(isEn, 'المدينة', 'City')}
+                      className="sf-inp min-h-[40px] text-xs w-full"
+                    />
+                    <input
+                      value={b.address || ''}
+                      onChange={(e) => setEditBranches((prev) => prev.map((x, j) => (j === i ? { ...x, address: e.target.value } : x)))}
+                      placeholder={tx(isEn, 'العنوان', 'Address')}
+                      className="sf-inp min-h-[40px] text-xs w-full"
+                    />
+                    <input
+                      dir="ltr"
+                      value={b.googleMapsUrl || ''}
+                      onChange={(e) => setEditBranches((prev) => prev.map((x, j) => (j === i ? { ...x, googleMapsUrl: e.target.value } : x)))}
+                      placeholder="https://maps.google.com/..."
+                      className="sf-inp min-h-[40px] text-xs w-full"
+                    />
+                  </div>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setEditBranches((prev) => [...prev, { name: '' }])}
+                  className="w-full min-h-[40px] rounded-xl border border-dashed border-[#15803D] text-[#15803D] text-xs font-extrabold"
+                >
+                  {tx(isEn, '+ أضف فرع', '+ Add branch')}
+                </button>
+                <div className="text-[11px] opacity-70">
+                  {tx(isEn, 'لما يكون عندك فرعين أو أكتر بيظهر اختيار الفرع للزبون أعلى المنيو. اضغط حفظ بعد التعديل.', 'With 2+ branches customers see a branch picker above the menu. Press save after editing.')}
                 </div>
               </div>
               <div className="pt-2 border-t border-[#CFE3D5] dark:border-[#2C3D32] space-y-2">
@@ -3819,6 +5190,13 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
       )}
 
       {/* Reports Modal */}
+      {/* Inventory & Recipes (Phase 1 of restaurant management) */}
+      {inventoryModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-[#14201A]/50 backdrop-blur-xs">
+          <InventoryPanel shop={shop} products={products} onClose={() => setInventoryModalOpen(false)} />
+        </div>
+      )}
+
       {reportsModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#14201A]/50 backdrop-blur-xs">
           <div className="sf-card max-w-md w-full p-6 space-y-4 shadow-xl">
@@ -3860,6 +5238,192 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         </div>
       )}
 
+      {/* Menu Analytics Modal: how many opened the menu, how many ordered */}
+      {analyticsModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#14201A]/50 backdrop-blur-xs"
+          onClick={() => setAnalyticsModalOpen(false)}
+        >
+          <div
+            className="sf-card max-w-md w-full p-5 sm:p-6 space-y-4 shadow-xl max-h-[90vh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-lg font-extrabold">{tx(isEn, 'إحصائيات المنيو', 'Menu Analytics')}</h3>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAnalyticsRefresh((n) => n + 1)}
+                  className="sf-btn min-h-[36px] px-2.5 text-xs"
+                  aria-label={tx(isEn, 'تحديث', 'Refresh')}
+                >
+                  <Loader2 className={`w-3.5 h-3.5 ${analyticsBusy ? 'animate-spin' : ''}`} />
+                  {tx(isEn, 'تحديث', 'Refresh')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAnalyticsModalOpen(false)}
+                  className="sf-btn min-h-[36px] w-10 shrink-0 px-0"
+                  aria-label={tx(isEn, 'إغلاق', 'Close')}
+                >
+                  <X className="h-4 w-4 shrink-0" />
+                </button>
+              </div>
+            </div>
+
+            {!analytics && analyticsAuthFailed ? (
+              <div className="rounded-2xl border border-[#FCA5A5] bg-[#FEF2F2] dark:bg-[#2A1414] dark:border-[#7F1D1D] p-3 space-y-2">
+                <div className="text-[11px] font-bold leading-relaxed text-[#991B1B] dark:text-[#FCA5A5]">
+                  {tx(
+                    isEn,
+                    'السيرفر رفض جلسة المتجر، فالأرقام مش هتظهر غير لما تسجل دخول تاني. التحديث لوحده مش هيفيد.',
+                    'The server refused the shop session, so the numbers stay hidden until you sign in again. Refresh alone cannot fix it.'
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const slug = String((shop as unknown as { storeSlug?: string }).storeSlug || shop.id || '');
+                    window.location.assign(slug ? `/login?owner=${encodeURIComponent(slug)}` : '/login');
+                  }}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[#B91C1C] px-4 text-xs font-black text-white"
+                >
+                  <LogIn className="h-3.5 w-3.5" />
+                  {tx(isEn, 'انتهت الجلسة · سجل دخول تاني', 'Session ended · sign in again')}
+                </button>
+              </div>
+            ) : !analytics && analyticsError ? (
+              <div className="rounded-2xl border border-[#FDE68A] bg-[#FFFBEB] dark:bg-[#2A2410] dark:border-[#5A4A16] p-2.5 text-[11px] font-bold leading-relaxed text-[#92400E] dark:text-[#FCD34D]">
+                {tx(
+                  isEn,
+                  'مقدرناش نجيب الأرقام دلوقتي، فالأرقام اللي تحت بتظهر صفر لحد ما التحميل يرجع. اضغط «تحديث».',
+                  'Could not load the numbers right now, so the numbers below show zero until loading works. Tap Refresh.'
+                )}
+              </div>
+            ) : null}
+
+            {analyticsView ? (
+              <>
+                <div className="grid grid-cols-3 gap-2 text-center">
+                  <div className="rounded-2xl bg-[#F6FBF7] dark:bg-[#0F1712] border border-[#CFE3D5] dark:border-[#2C3D32] p-2.5 space-y-0.5">
+                    <div className="text-[10px] font-bold text-[#4B5B52] dark:text-[#A3B5AA]">
+                      {tx(isEn, 'فتحوا المنيو', 'Menu opens')}
+                    </div>
+                    <div className="text-xl font-extrabold tabular-nums">{analyticsView.sums.today.views}</div>
+                  </div>
+                  <div className="rounded-2xl bg-[#F6FBF7] dark:bg-[#0F1712] border border-[#CFE3D5] dark:border-[#2C3D32] p-2.5 space-y-0.5">
+                    <div className="text-[10px] font-bold text-[#4B5B52] dark:text-[#A3B5AA]">
+                      {tx(isEn, 'فتحوا صفحة الطلب', 'Order form opened')}
+                    </div>
+                    <div className="text-xl font-extrabold tabular-nums">{analyticsView.sums.today.intents}</div>
+                  </div>
+                  <div className="rounded-2xl bg-[#DCFCE7] dark:bg-[#173323] p-2.5 space-y-0.5">
+                    <div className="text-[10px] font-bold text-[#14532D] dark:text-[#BBF7D0]">
+                      {tx(isEn, 'طلبوا من المنيو', 'Ordered from menu')}
+                    </div>
+                    <div className="text-xl font-extrabold text-[#15803D] dark:text-[#4ADE80] tabular-nums">
+                      {analyticsView.sums.today.orders}
+                    </div>
+                  </div>
+                </div>
+                <div className="text-center text-[11px] font-bold text-[#4B5B52] dark:text-[#A3B5AA]">
+                  {tx(isEn, 'أرقام النهاردة', "Today's numbers")}
+                </div>
+
+                <div className="space-y-2 text-sm font-bold">
+                  <div className="flex justify-between p-3 rounded-2xl bg-[#F6FBF7] dark:bg-[#0F1712] border border-[#CFE3D5] dark:border-[#2C3D32]">
+                    <span>{tx(isEn, 'آخر ٧ أيام', 'Last 7 days')}</span>
+                    <span className="tabular-nums">
+                      {tx(
+                        isEn,
+                        `${analyticsView.sums.d7.views} فتح · ${analyticsView.sums.d7.orders} طلب`,
+                        `${analyticsView.sums.d7.views} opens · ${analyticsView.sums.d7.orders} orders`
+                      )}
+                    </span>
+                  </div>
+                  <div className="flex justify-between p-3 rounded-2xl bg-[#F6FBF7] dark:bg-[#0F1712] border border-[#CFE3D5] dark:border-[#2C3D32]">
+                    <span>{tx(isEn, 'آخر ٣٠ يوم', 'Last 30 days')}</span>
+                    <span className="tabular-nums">
+                      {tx(
+                        isEn,
+                        `${analyticsView.sums.d30.views} فتح · ${analyticsView.sums.d30.orders} طلب`,
+                        `${analyticsView.sums.d30.views} opens · ${analyticsView.sums.d30.orders} orders`
+                      )}
+                    </span>
+                  </div>
+                  <div className="flex justify-between p-3 rounded-2xl bg-[#DCFCE7] dark:bg-[#173323]">
+                    <span>{tx(isEn, 'نسبة الطلب النهاردة', 'Order rate today')}</span>
+                    <span className="text-[#15803D] dark:text-[#BBF7D0] tabular-nums">
+                      {analyticsView.sums.today.views === 0
+                        ? tx(isEn, 'لسه مفيش زيارات النهاردة', 'No visits today yet')
+                        : analyticsView.sums.today.orders >= analyticsView.sums.today.views
+                          ? tx(isEn, '100%+', '100%+')
+                          : `${Math.round((analyticsView.sums.today.orders / analyticsView.sums.today.views) * 100)}%`}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <b className="block text-sm font-extrabold">{tx(isEn, 'آخر ٧ أيام يوماً بيوم', 'Last 7 days, day by day')}</b>
+                  {(() => {
+                    const last7 = analyticsView.days.slice(-7);
+                    const maxViews = Math.max(1, ...last7.map((row) => row.views));
+                    return last7.map((row) => {
+                      const pct = Math.round((row.views / maxViews) * 100);
+                      const label = `${row.d.slice(8, 10)}/${row.d.slice(5, 7)}`;
+                      return (
+                        <div key={row.d} className="flex items-center gap-2">
+                          <span className="w-11 text-[11px] font-bold tabular-nums text-[#4B5B52] dark:text-[#A3B5AA]">{label}</span>
+                          <div className="flex-1 h-3 rounded-full bg-[#E7F1EA] dark:bg-[#173323] overflow-hidden">
+                            <div style={{ width: `${pct}%` }} className="h-full rounded-full bg-[#15803D]" />
+                          </div>
+                          <span className="w-24 text-[11px] font-extrabold tabular-nums text-end">
+                            {tx(isEn, `${row.views} فتح · ${row.orders} طلب`, `${row.views} opens · ${row.orders} orders`)}
+                          </span>
+                        </div>
+                      );
+                    });
+                  })()}
+                </div>
+
+                <p className="text-[11px] font-bold leading-relaxed text-[#4B5B52] dark:text-[#A3B5AA]">
+                  {!analytics
+                    ? tx(
+                        isEn,
+                        'الأرقام دي مؤقتة لحد ما التحميل يرجع.',
+                        'These numbers are temporary until loading works.'
+                      )
+                    : analyticsView.viewsSince
+                    ? tx(
+                        isEn,
+                        `عداد فتح المنيو بدأ يوم ${analyticsView.viewsSince.slice(8, 10)}/${analyticsView.viewsSince.slice(5, 7)}. الطلبات بتتحسب من طلبات المنيو بس، من غير طلبات الكاشير.`,
+                        `Menu-open counting started on ${analyticsView.viewsSince.slice(8, 10)}/${analyticsView.viewsSince.slice(5, 7)}. Orders here are menu orders only, cashier sales are not counted.`
+                      )
+                    : tx(
+                        isEn,
+                        'لسه محدش فتح المنيو من ساعة ما العداد اشتغل. الأرقام بتظهر أول ما حد يفتح المنيو.',
+                        'Nobody has opened the menu since counting started. Numbers appear as soon as someone opens it.'
+                      )}
+                </p>
+              </>
+            ) : (
+              <div className="flex flex-col items-center justify-center gap-2 py-8 text-center">
+                {analyticsBusy ? (
+                  <Loader2 className="w-5 h-5 animate-spin text-[#15803D]" />
+                ) : (
+                  <BarChart3 className="w-6 h-6 text-[#4B5B52]" />
+                )}
+                <span className="text-sm font-bold text-[#4B5B52] dark:text-[#A3B5AA]">
+                  {analyticsBusy
+                    ? tx(isEn, 'بنحسب الأرقام…', 'Loading the numbers…')
+                    : analyticsError || tx(isEn, 'مفيش أرقام للعرض', 'Nothing to show yet')}
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Subscription Modal (Strictly Admin-only activation via WhatsApp/Gmail) */}
       {subscriptionModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#14201A]/50 backdrop-blur-xs">
@@ -3885,10 +5449,12 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                       `مفعل حتى تاريخ ${shopAccess.expirationDateFormatted}`,
                       `Active until ${shopAccess.expirationDateFormatted}`
                     )
-                  : tx(isEn, 'فترة تجريبية مجانية (7 أيام)', '7-Day Free Trial')}
+                  : tx(isEn, 'فترة تجريبية مجانية (48 ساعة)', '48-Hour Free Trial')}
               </div>
               <div className="text-xs font-bold tabular-nums">
-                {tx(isEn, `الأيام المتبقية: ${daysRemaining} يوم`, `Days remaining: ${daysRemaining} days`)}
+                {isPaidSubscription || hoursRemaining > 48
+                  ? tx(isEn, `الأيام المتبقية: ${daysRemaining} يوم`, `Days remaining: ${daysRemaining} days`)
+                  : tx(isEn, `الساعات المتبقية: ${hoursRemaining} ساعة`, `Hours remaining: ${hoursRemaining} hours`)}
               </div>
             </div>
 

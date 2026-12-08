@@ -7,6 +7,7 @@ import {
   type SubscriptionStatus,
 } from '../types';
 import { DEMO_PROJECTS } from '../data/demoProjects';
+import { auth } from '../firebase';
 
 export const LS_KEYS = {
   USERS: 'users',
@@ -15,6 +16,7 @@ export const LS_KEYS = {
   LAST_STORE: 'lastStore',
   ADMIN_TOKEN: 'adminToken',
   PLATFORM_SETTINGS: 'ghazalo_platform_settings',
+  OWNER_TOKENS: 'ghazalo_owner_tokens',
 } as const;
 
 export interface DemoUserRecord {
@@ -111,7 +113,11 @@ export function shopToDemoRecord(
 ): DemoRestaurantRecord {
   const now = Date.now();
   const storeSlug = deriveShopSlug(shop);
-  const trialEnds = shop.trialEndsAt || now + 7 * 24 * 60 * 60 * 1000;
+  // Never invent a rolling trial date for a shop that already has a history:
+  // an unknown trial end is derived from the shop's own creation time, not from today.
+  const createdMs = Number(shop.createdAt || 0);
+  const trialEnds =
+    shop.trialEndsAt || (createdMs ? createdMs + 48 * 60 * 60 * 1000 : now + 48 * 60 * 60 * 1000);
   const subEnds = shop.subscriptionExpiresAt || trialEnds;
   return {
     id: shop.id,
@@ -136,7 +142,7 @@ export function shopToDemoRecord(
     vatPct: Number(shop.vatPct ?? 0),
     enablePackagingFee: Boolean(shop.enablePackagingFee),
     packagingFee: Number(shop.packagingFee ?? 0),
-    createdAt: now,
+    createdAt: createdMs || now,
     shop: {
       ...shop,
       storeSlug,
@@ -157,7 +163,7 @@ export function shopToDemoRecord(
 
 function getDefaultDemoSeed(): DemoRestaurantRecord[] {
   const now = Date.now();
-  const sevenDays = 7 * 24 * 60 * 60 * 1000;
+  const trialMs = 48 * 60 * 60 * 1000;
   const firstDemo = DEMO_PROJECTS[0];
 
   const kebdaShop: Shop = {
@@ -179,7 +185,7 @@ function getDefaultDemoSeed(): DemoRestaurantRecord[] {
     nameEn: 'Kebda Masr',
     whatsapp: '01015861991',
     subscriptionStatus: 'trial',
-    trialEndsAt: now + sevenDays,
+    trialEndsAt: now + trialMs,
     deliveryFee: 20,
     freeDelivery: false,
     freeDeliveryMinOrder: 200,
@@ -211,7 +217,7 @@ function getDefaultDemoSeed(): DemoRestaurantRecord[] {
     nameEn: 'Koshary Corner',
     whatsapp: '01015861991',
     subscriptionStatus: 'trial',
-    trialEndsAt: now + sevenDays,
+    trialEndsAt: now + trialMs,
     deliveryFee: 25,
     freeDelivery: false,
     freeDeliveryMinOrder: 250,
@@ -359,7 +365,7 @@ export function registerDemoAccount(input: {
   const storeSlug = makeUniqueStoreSlug(cleanName);
   const shopId = storeSlug;
   const now = Date.now();
-  const sevenDays = 7 * 24 * 60 * 60 * 1000;
+  const trialMs = 48 * 60 * 60 * 1000;
   const templateProducts = (DEMO_PROJECTS[0]?.products || []).map((p, idx) => ({
     ...p,
     id: `${storeSlug}-p-${idx + 1}`,
@@ -389,7 +395,7 @@ export function registerDemoAccount(input: {
     whatsapp: cleanPhone,
     isOpen: true,
     subscriptionStatus: 'trial',
-    trialEndsAt: now + sevenDays,
+    trialEndsAt: now + trialMs,
     deliveryFee: 20,
     freeDelivery: false,
     freeDeliveryMinOrder: 0,
@@ -538,7 +544,7 @@ export function findLocalRestaurantBySlugOrShopId(queryVal: string): DemoRestaur
         acceptOrders: true,
         isOpen: true,
         subscriptionStatus: 'trial',
-        whatsapp: String(storeMatch.whatsapp || storeMatch.phone || '201015861991'),
+        whatsapp: String(storeMatch.whatsapp || storeMatch.phone || ''),
       };
       const prods = Array.isArray(storeMatch.items || storeMatch.products)
         ? ((storeMatch.items || storeMatch.products) as Product[])
@@ -570,14 +576,127 @@ export function findLocalRestaurantByIdentifier(identifier: string): DemoRestaur
   );
 }
 
-export function setAuthSessionStorage(storeSlug: string, token: string): void {
+const SESSION_COOKIE = 'gz_sess';
+const SESSION_IDB = 'gz_session_db';
+
+function writeSessionCookie(slug: string, token: string): void {
   try {
-    if (storeSlug) {
-      localStorage.setItem(LS_KEYS.LAST_STORE, normalizeStoreSlug(storeSlug) || storeSlug);
+    const val = encodeURIComponent(`${slug}|${token}`);
+    const secure = window.location.protocol === 'https:' ? '; Secure' : '';
+    document.cookie = `${SESSION_COOKIE}=${val}; Max-Age=${400 * 24 * 3600}; Path=/; SameSite=Lax${secure}`;
+  } catch {
+    // ignore
+  }
+}
+
+function readSessionCookie(): { token: string; lastStore: string } {
+  try {
+    const m = document.cookie.split('; ').find((c) => c.startsWith(`${SESSION_COOKIE}=`));
+    if (!m) return { token: '', lastStore: '' };
+    const [slug, ...rest] = decodeURIComponent(m.slice(SESSION_COOKIE.length + 1)).split('|');
+    return { token: rest.join('|'), lastStore: slug || '' };
+  } catch {
+    return { token: '', lastStore: '' };
+  }
+}
+
+function clearSessionCookieToken(): void {
+  try {
+    const { lastStore } = readSessionCookie();
+    const secure = window.location.protocol === 'https:' ? '; Secure' : '';
+    // keep only the shop name so the login screen stays pre-filled
+    document.cookie = `${SESSION_COOKIE}=${encodeURIComponent(`${lastStore}|`)}; Max-Age=${400 * 24 * 3600}; Path=/; SameSite=Lax${secure}`;
+  } catch {
+    // ignore
+  }
+}
+
+function idbOpen(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(SESSION_IDB, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('kv');
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function idbWriteSession(slug: string, token: string): void {
+  try {
+    void idbOpen()
+      .then((db) => {
+        const tx = db.transaction('kv', 'readwrite');
+        tx.objectStore('kv').put({ slug, token }, 'session');
+      })
+      .catch(() => undefined);
+  } catch {
+    // ignore
+  }
+}
+
+/** Called once before the app renders: copies a session saved in IndexedDB back into localStorage. */
+export async function restoreSessionFromBackups(): Promise<void> {
+  try {
+    const lsTok = localStorage.getItem(LS_KEYS.TOKEN);
+    if (lsTok) {
+      // existing logged-in device: back the session up to cookie + IndexedDB too
+      if (!readSessionCookie().token) {
+        const slug = localStorage.getItem(LS_KEYS.LAST_STORE) || '';
+        writeSessionCookie(slug, lsTok);
+        idbWriteSession(slug, lsTok);
+      }
+      return;
     }
+    const ck = readSessionCookie();
+    if (ck.token) {
+      localStorage.setItem(LS_KEYS.TOKEN, ck.token);
+      if (ck.lastStore) localStorage.setItem(LS_KEYS.LAST_STORE, ck.lastStore);
+      return;
+    }
+    const db = await idbOpen();
+    const rec = await new Promise<{ slug?: string; token?: string } | undefined>((resolve) => {
+      const r = db.transaction('kv').objectStore('kv').get('session');
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => resolve(undefined);
+    });
+    if (rec?.token) {
+      localStorage.setItem(LS_KEYS.TOKEN, rec.token);
+      if (rec.slug) localStorage.setItem(LS_KEYS.LAST_STORE, rec.slug);
+      writeSessionCookie(rec.slug || '', rec.token);
+    }
+  } catch {
+    // never block the app
+  }
+}
+
+export function setAuthSessionStorage(storeSlug: string, token: string): void {
+  const slug = storeSlug ? normalizeStoreSlug(storeSlug) || storeSlug : '';
+  // Never replace a real signed merchant token (needed for the order inbox) of the SAME shop with a placeholder
+  // session marker ("fb-..." / "gh-store-...").
+  try {
+    const cur = localStorage.getItem(LS_KEYS.TOKEN) || '';
+    const curStore = localStorage.getItem(LS_KEYS.LAST_STORE) || '';
+    if (
+      token &&
+      token.split('.').length !== 2 &&
+      cur.split('.').length === 2 &&
+      slug &&
+      normalizeStoreSlug(curStore) === slug
+    ) {
+      token = cur;
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    if (slug) localStorage.setItem(LS_KEYS.LAST_STORE, slug);
     if (token) localStorage.setItem(LS_KEYS.TOKEN, token);
   } catch {
     // ignore storage restriction
+  }
+  const t = token || readSessionCookie().token;
+  if (t) {
+    writeSessionCookie(slug || readSessionCookie().lastStore, t);
+    idbWriteSession(slug, t);
   }
 }
 
@@ -588,20 +707,310 @@ export function clearAuthTokenKeepLastStore(): void {
   } catch {
     // ignore storage restriction
   }
-}
-
-export function getStoredAuthSession(): { token: string; lastStore: string } {
+  clearSessionCookieToken();
   try {
-    return {
-      token: localStorage.getItem(LS_KEYS.TOKEN) || '',
-      lastStore: localStorage.getItem(LS_KEYS.LAST_STORE) || '',
-    };
+    void idbOpen()
+      .then((db) => {
+        db.transaction('kv', 'readwrite').objectStore('kv').delete('session');
+      })
+      .catch(() => undefined);
   } catch {
-    return { token: '', lastStore: '' };
+    // ignore
   }
 }
 
+export function getStoredAuthSession(): { token: string; lastStore: string } {
+  let token = '';
+  let lastStore = '';
+  try {
+    token = localStorage.getItem(LS_KEYS.TOKEN) || '';
+    lastStore = localStorage.getItem(LS_KEYS.LAST_STORE) || '';
+  } catch {
+    // storage blocked
+  }
+  if (!token || !lastStore) {
+    const ck = readSessionCookie();
+    if (!token && ck.token) {
+      token = ck.token;
+      try {
+        localStorage.setItem(LS_KEYS.TOKEN, token);
+      } catch {
+        // ignore
+      }
+    }
+    if (!lastStore && ck.lastStore) lastStore = ck.lastStore;
+  }
+  return { token, lastStore };
+}
+
 const PHONE_EMAIL_MAP_KEY = 'ghazalo_phone_email_map';
+
+/** The owner's real credential for the server APIs:
+ *  - a signed merchant token (two-part) from a phone / email login, or
+ *  - a live Firebase ID token from a Google / email login.
+ *  The app also stores session markers ("fb-<uid>", "gh-store-…") in the same slot. Those are
+ *  not credentials — sending one always came back 401 — so they are never returned here. */
+/** Long-lived per-shop owner tokens minted from a Firebase ID token. They survive the browser
+ *  dropping the Firebase session, so inventory/orders never dead-end behind a login prompt. */
+function readOwnerTokens(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(LS_KEYS.OWNER_TOKENS);
+    const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    return map && typeof map === 'object' ? map : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveOwnerToken(storeSlug: string, token: string): void {
+  if (!token || token.split('.').length !== 2) return;
+  const slug = normalizeStoreSlug(storeSlug) || storeSlug;
+  if (!slug) return;
+  try {
+    const map = readOwnerTokens();
+    map[slug] = token;
+    localStorage.setItem(LS_KEYS.OWNER_TOKENS, JSON.stringify(map));
+  } catch {
+    // ignore storage restriction
+  }
+}
+
+/** Shop id baked into a signed merchant token. '' for Firebase ID tokens and anything unreadable. */
+function tokenShopId(token: string): string {
+  if (!token || token.split('.').length !== 2) return '';
+  try {
+    const payload = JSON.parse(atob(token.split('.')[0].replace(/-/g, '+').replace(/_/g, '/'))) as {
+      shopId?: unknown;
+    };
+    return typeof payload?.shopId === 'string' ? payload.shopId : '';
+  } catch {
+    return '';
+  }
+}
+
+function tokenStoreSlug(token: string): string {
+  if (!token || token.split('.').length !== 2) return '';
+  try {
+    const payload = JSON.parse(atob(token.split('.')[0].replace(/-/g, '+').replace(/_/g, '/'))) as {
+      storeSlug?: unknown;
+    };
+    return typeof payload?.storeSlug === 'string' ? payload.storeSlug : '';
+  } catch {
+    return '';
+  }
+}
+
+/** A token belongs to this shop when either of its two names matches: the registry shopId it was
+ *  minted with, or the store slug the dashboard routes by. Password logins and the dashboard name
+ *  the same shop differently, and treating that as "no session" is what walled owners out. */
+function tokenMatchesShop(token: string, shopId: string): boolean {
+  if (!shopId) return true;
+  return tokenShopId(token) === shopId || tokenStoreSlug(token) === shopId;
+}
+
+/** Durable tokens are filed under the shop id, the only key a shop cannot share with another shop.
+ *  Slug keys stay for older sessions, but a slug can name two different shops, so lookups that
+ *  know the shop id always go through here first. */
+const SHOP_TOKEN_PREFIX = 'shopid:';
+
+function saveShopOwnerToken(shopId: string, token: string): void {
+  if (!shopId || !token || token.split('.').length !== 2) return;
+  try {
+    const map = readOwnerTokens();
+    map[SHOP_TOKEN_PREFIX + shopId] = token;
+    localStorage.setItem(LS_KEYS.OWNER_TOKENS, JSON.stringify(map));
+  } catch {
+    // ignore storage restriction
+  }
+}
+
+/** The durable token that belongs to this exact shop, or '' when we hold none for it. */
+export function storedOwnerTokenForShop(shopId: string): string {
+  if (!shopId) return '';
+  const map = readOwnerTokens();
+  const direct = map[SHOP_TOKEN_PREFIX + shopId];
+  if (direct && tokenMatchesShop(direct, shopId)) return direct;
+  // Older entries are filed by slug; trust one only when its payload names this shop.
+  for (const value of Object.values(map)) {
+    if (value && tokenMatchesShop(value, shopId)) return value;
+  }
+  return '';
+}
+
+function storedOwnerToken(storeSlug?: string): string {
+  const slug = normalizeStoreSlug(storeSlug || '') || storeSlug || '';
+  const map = readOwnerTokens();
+  const direct = slug ? map[slug] : '';
+  if (direct && direct.split('.').length === 2) return direct;
+  const vals = Object.values(map).filter((t) => t && t.split('.').length === 2);
+  // A single-shop browser can still use its one durable token when the stored slug drifted
+  // (Firebase login writes the account slug, the dashboard route may use another).
+  if (vals.length === 1) return vals[0];
+  return '';
+}
+
+/** Trade the signed-in Firebase owner's ID token for a durable merchant token for this shop. */
+export async function mintOwnerToken(shopId: string, storeSlug: string): Promise<string> {
+  try {
+    const user = auth.currentUser;
+    if (!user || !shopId) return '';
+    const idToken = await user.getIdToken();
+    if (!idToken) return '';
+    const r = await fetch('/api/store-auth/owner-token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ shopId, storeSlug, idToken }),
+    });
+    const d = (await r.json().catch(() => null)) as
+      | { ok?: boolean; token?: string; storeSlug?: string }
+      | null;
+    if (!d?.ok || !d.token) return '';
+    const slug = normalizeStoreSlug(d.storeSlug || storeSlug) || storeSlug || shopId;
+    saveOwnerToken(slug, d.token);
+    // Also file it under the slug this browser actually routes with, so the durable fallback
+    // is found even when the server registry slug differs from the dashboard slug.
+    const localSlug = getStoredAuthSession().lastStore;
+    if (localSlug && normalizeStoreSlug(localSlug) !== slug) saveOwnerToken(localSlug, d.token);
+    saveOwnerToken(shopId, d.token);
+    saveShopOwnerToken(shopId, d.token);
+    setAuthSessionStorage(slug, d.token);
+    return d.token;
+  } catch {
+    return '';
+  }
+}
+
+function shopIdFromApiUrl(url: string): string {
+  const m = /\/api\/(?:inventory|orders|analytics)\/([^/?#]+)/.exec(url || '');
+  return m ? decodeURIComponent(m[1]) : '';
+}
+
+/** Drop the durable token for one shop (logout, or after the server revoked it). */
+export function forgetOwnerToken(storeSlug: string, shopId = ''): void {
+  const slug = normalizeStoreSlug(storeSlug) || storeSlug;
+  try {
+    const map = readOwnerTokens();
+    let changed = false;
+    if (slug && map[slug]) {
+      delete map[slug];
+      changed = true;
+    }
+    if (shopId && map[SHOP_TOKEN_PREFIX + shopId]) {
+      delete map[SHOP_TOKEN_PREFIX + shopId];
+      changed = true;
+    }
+    if (changed) localStorage.setItem(LS_KEYS.OWNER_TOKENS, JSON.stringify(map));
+  } catch {
+    // ignore storage restriction
+  }
+}
+
+/** Revoke every durable owner token for this shop server-side (needs a live Firebase owner). */
+export async function revokeOwnerTokens(shopId: string, storeSlug: string): Promise<void> {
+  try {
+    const user = auth.currentUser;
+    if (!user || !shopId) return;
+    const idToken = await user.getIdToken();
+    if (!idToken) return;
+    await fetch('/api/store-auth/revoke-owner-token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ shopId, idToken }),
+    });
+    forgetOwnerToken(storeSlug, shopId);
+  } catch {
+    // never block a logout
+  }
+}
+
+export async function ownerCredential(forceRefresh = false, expectedShopId = ''): Promise<string> {
+  if (expectedShopId) {
+    // A token minted for this shop always wins: the session slot may still hold another shop's.
+    const shopToken = storedOwnerTokenForShop(expectedShopId);
+    if (shopToken) return shopToken;
+  }
+  const { token, lastStore } = getStoredAuthSession();
+  if (token && token.split('.').length === 2) {
+    const namesShop = tokenMatchesShop(token, expectedShopId);
+    if (!expectedShopId || namesShop || (!tokenShopId(token) && !tokenStoreSlug(token))) return token;
+  }
+  const durable = storedOwnerToken(lastStore);
+  if (durable && tokenMatchesShop(durable, expectedShopId)) {
+    return durable;
+  }
+  try {
+    const user = auth.currentUser;
+    if (user) {
+      const idt = await user.getIdToken(forceRefresh);
+      if (idt) return idt;
+    }
+  } catch {
+    // offline, or the session could not be refreshed: no credential this time
+  }
+  // Last resort: the merchant token this browser already holds, even when its shop names do not
+  // literally match the name in the URL. The server knows every name a shop answers to and is the
+  // judge; refusing the token here is how a correctly signed-in owner ends up staring at
+  // "session ended" while the token in storage was fine all along.
+  const sessionToken = token && token.split('.').length === 2 ? token : '';
+  if (sessionToken) return sessionToken;
+  if (durable && durable.split('.').length === 2) return durable;
+  return '';
+}
+
+export type OwnerFetchError = 'auth' | 'network' | 'server';
+
+export type OwnerFetchResult = { ok: true; response: Response } | { ok: false; reason: OwnerFetchError };
+
+/** fetch() with the owner credential, one forced token refresh when the server answers 401/403,
+ *  and a reason the caller can show the owner when it still fails. */
+export async function ownerFetch(url: string, init: RequestInit = {}): Promise<OwnerFetchResult> {
+  const shopId = shopIdFromApiUrl(url);
+  const tryMint = async (): Promise<string> => {
+    if (!shopId) return '';
+    const { lastStore } = getStoredAuthSession();
+    return await mintOwnerToken(shopId, lastStore || '');
+  };
+  let cred = await ownerCredential(false, shopId);
+  if (!cred) cred = await tryMint();
+  if (!cred) return { ok: false, reason: 'auth' };
+  const send = (token: string): Promise<Response> =>
+    fetch(url, {
+      ...init,
+      headers: { ...((init.headers as Record<string, string> | undefined) || {}), Authorization: `Bearer ${token}` },
+    });
+  let r: Response;
+  try {
+    r = await send(cred);
+  } catch {
+    return { ok: false, reason: 'network' };
+  }
+  if (r.status === 401 || r.status === 403) {
+    // A cached ID token that expired (or was minted before the session was restored) answers 401.
+    const fresh = await ownerCredential(true, shopId);
+    if (fresh && fresh !== cred) {
+      cred = fresh;
+      try {
+        r = await send(cred);
+      } catch {
+        return { ok: false, reason: 'network' };
+      }
+    }
+  }
+  if (r.status === 401 || r.status === 403) {
+    // Still refused: mint (or re-mint) the durable owner token for this shop and try once more.
+    const minted = await tryMint();
+    if (minted && minted !== cred) {
+      cred = minted;
+      try {
+        r = await send(cred);
+      } catch {
+        return { ok: false, reason: 'network' };
+      }
+    }
+  }
+  if (!r.ok) return { ok: false, reason: r.status === 401 || r.status === 403 ? 'auth' : 'server' };
+  return { ok: true, response: r };
+}
 
 export function savePhoneEmailMapping(phone: string, email: string): void {
   const normPhone = normalizeEgyptianPhone(phone);
@@ -636,4 +1045,41 @@ export function lookupEmailByPhone(phone: string): string {
   const restMatch = findLocalRestaurantByIdentifier(normPhone);
   if (restMatch?.email) return restMatch.email;
   return '';
+}
+
+
+/**
+ * Owner check for the menu page. Rejects only what is provably NOT this shop's owner session:
+ * a signed token issued for a different shop, or for a non-merchant role (e.g. cashier link).
+ * Every other kind of owner session (Firebase "fb-...", local "gh-store-..." tokens, legacy tokens
+ * without storeSlug) keeps working through the last-store match.
+ */
+export function tokenBelongsToShop(token: string, lastStore: string, slugs: string[]): boolean {
+  const norm = (x: unknown) => {
+    const raw = String(x || '').trim().toLowerCase();
+    let dec = raw;
+    try { dec = decodeURIComponent(raw); } catch { /* keep raw */ }
+    return [raw, dec, normalizeStoreSlug(dec) || ''].filter(Boolean);
+  };
+  const wanted = slugs.flatMap(norm);
+  if (!token || !wanted.length) return false;
+  const lastOk = norm(lastStore).some((x) => wanted.includes(x));
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 2) return lastOk; // not a signed server token (fb-, gh-store-, legacy): trust last-store match
+    const part = parts[0].replace(/-/g, '+').replace(/_/g, '/');
+    const json = decodeURIComponent(
+      Array.from(atob(part + '='.repeat((4 - (part.length % 4)) % 4)))
+        .map((c) => '%' + c.charCodeAt(0).toString(16).padStart(2, '0'))
+        .join('')
+    );
+    const d = JSON.parse(json) as { role?: string; storeSlug?: string; shopId?: string };
+    if (d.role && d.role !== 'merchant') return false;
+    const mine = [d.storeSlug, d.shopId].flatMap(norm);
+    // A signed token that names this shop is enough by itself; one naming another shop never counts.
+    if (!mine.length) return lastOk; // legacy token without a shop: trust last-store match
+    return mine.some((m) => wanted.includes(m));
+  } catch {
+    return lastOk; // undecodable legacy token: trust last-store match
+  }
 }

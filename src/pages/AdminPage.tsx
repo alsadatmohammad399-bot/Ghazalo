@@ -109,6 +109,7 @@ interface UnifiedRestaurantRow {
   productsCount?: number;
   subscriptionDateFormatted: string;
   daysLeft: number;
+  isDemo?: boolean;
   statusCategory: Exclude<AdminFilterId, 'all'>;
   statusLabel: string;
   deliveryFee: number;
@@ -547,7 +548,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         statusLabel = 'مفعل سنوي';
       } else if (access.reason === 'monthly' || access.reason === 'active') {
         statusCategory = 'monthly';
-        statusLabel = 'مفعل شهري';
+        statusLabel = access.isDemo ? 'ديمو' : 'مفعل شهري';
       } else {
         statusCategory = 'trial';
         statusLabel = 'تجريبي';
@@ -574,6 +575,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         productsCount: serverMatch?.productsCount ?? localMatch?.products?.length,
         subscriptionDateFormatted: expDate ? formatArabicDate(expDate) : '-',
         daysLeft: access.daysLeft,
+        isDemo: access.isDemo || undefined,
         statusCategory,
         statusLabel,
         deliveryFee: Number(effectiveShop.deliveryFee ?? localMatch?.deliveryFee ?? 0),
@@ -597,7 +599,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       if (!mergedMap.has(key) && !mergedMap.has(srv.shopId)) {
         const lm = localByKey[srv.shopId] || (slug ? localByKey[slug] : undefined);
         const now = Date.now();
-        const fallbackTrialEnd = Number(srv.createdAt || now) + 7 * 24 * 60 * 60 * 1000;
+        const fallbackTrialEnd = Number(srv.createdAt || now) + 48 * 60 * 60 * 1000;
         const baseDefaults: Shop = {
           id: srv.shopId,
           ownerId: srv.ownerId || '',
@@ -781,7 +783,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     const now = Date.now();
     try {
       if (action === 'trial') {
-        const trialEndsAt = now + 7 * 24 * 60 * 60 * 1000;
+        const trialEndsAt = now + 48 * 60 * 60 * 1000;
         if (row.fromFirestore && isAdminEmail) {
           await extendTrialShop(row.shopId, 7);
         }
@@ -791,11 +793,11 @@ export const AdminPage: React.FC<AdminPageProps> = ({
             subscriptionStatus: 'trial',
             approvedByAdmin: true,
             trialEndsAt,
-            plan: 'تجريبي مجاني - 7 أيام',
+            plan: 'تجريبي مجاني - 48 ساعة',
           },
           { status: 'trial', trialEndDate: trialEndsAt }
         );
-        showToast(`تم تفعيل التجربة المجانية (7 أيام) لـ ${row.nameAr}`);
+        showToast(`تم تفعيل التجربة المجانية (48 ساعة) لـ ${row.nameAr}`);
       } else if (action === 'monthly') {
         const expiresAt = now + 30 * 24 * 60 * 60 * 1000;
         if (row.fromFirestore && isAdminEmail) {
@@ -856,17 +858,23 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const handleConfirmDelete = async () => {
     const row = deleteTarget;
     if (!row) return;
-    if (row.fromFirestore && !isAdminEmail) {
-      showToast('سجّل دخول جوجل بإيميل الأدمن الأول عشان تحذف المطعم ده');
+    if (deleteConfirmText.trim() !== (row.nameAr || '').trim()) {
+      showToast('اكتب اسم المطعم بالظبط عشان تأكد الحذف');
       return;
     }
     setDeleting(true);
     try {
+      let firestoreNote = '';
       if (row.fromFirestore) {
-        await adminDeleteShopFully(row.shopId);
+        if (isAdminEmail) {
+          await adminDeleteShopFully(row.shopId);
+        } else {
+          // Without the Google admin sign-in the cloud copy can't be purged, but the menu link and server data go now.
+          firestoreNote = ' (نسخة جوجل محتاجة دخول جوجل بإيميل الأدمن عشان تتمسح)';
+        }
       }
       const slugs = Array.from(new Set([row.storeSlug, row.shopId].filter(Boolean)));
-      await Promise.all(
+      const delResults = await Promise.all(
         slugs.map((slug) =>
           fetch('/api/store-auth/delete-shop', {
             method: 'POST',
@@ -875,19 +883,70 @@ export const AdminPage: React.FC<AdminPageProps> = ({
           }).catch(() => null)
         )
       );
+      // Do not claim success if the server refused the delete (e.g. expired admin session).
+      if (delResults.some((r) => r && r.status === 401)) throw new Error('unauthorized');
       const keep = (id: string, slug: string) => id !== row.shopId && slug !== row.storeSlug;
       saveLocalRestaurants(getLocalRestaurants().filter((r) => keep(r.shopId || r.id || '', r.storeSlug || '')));
       setLocalRestaurants(getLocalRestaurants());
       setFirestoreShops((prev) => prev.filter((x) => keep(x.id, x.storeSlug || '')));
       setServerStores((prev) => prev.filter((x) => keep(x.shopId, x.storeSlug)));
       setFirestoreCreds((prev) => prev.filter((x) => x.shopId !== row.shopId));
-      showToast(`تم حذف ${row.nameAr} نهائياً`);
+      showToast(`تم حذف ${row.nameAr} نهائياً${firestoreNote}`);
       setDeleteTarget(null);
       setDeleteConfirmText('');
     } catch {
       showToast('تعذر الحذف. تأكد من دخولك بإيميل الأدمن وحاول تاني');
     } finally {
       setDeleting(false);
+    }
+  };
+
+  // Delete every restaurant that belongs to one Gmail/email, with its data and server login records.
+  const [emailDelOpen, setEmailDelOpen] = useState(false);
+  const [emailDelValue, setEmailDelValue] = useState('');
+  const [emailDelBusy, setEmailDelBusy] = useState(false);
+  const emailDelMatches = useMemo(() => {
+    const q = emailDelValue.trim().toLowerCase();
+    if (!q || !q.includes('@')) return [] as UnifiedRestaurantRow[];
+    return rows.filter((r) => (r.email || '').trim().toLowerCase() === q);
+  }, [rows, emailDelValue]);
+
+  const handleDeleteByEmail = async () => {
+    const targets = emailDelMatches;
+    if (targets.length === 0) return;
+    if (targets.some((r) => r.fromFirestore) && !isAdminEmail) {
+      showToast('سجّل دخول جوجل بإيميل الأدمن الأول عشان تحذف المطعم ده');
+      return;
+    }
+    setEmailDelBusy(true);
+    try {
+      for (const row of targets) {
+        if (row.fromFirestore) await adminDeleteShopFully(row.shopId);
+        const slugs = Array.from(new Set([row.storeSlug, row.shopId].filter(Boolean)));
+        const results = await Promise.all(
+          slugs.map((slug) =>
+            fetch('/api/store-auth/delete-shop', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+              body: JSON.stringify({ storeSlug: slug }),
+            }).catch(() => null)
+          )
+        );
+        if (results.some((r) => r && r.status === 401)) throw new Error('unauthorized');
+        const keep = (id: string, slug: string) => id !== row.shopId && slug !== row.storeSlug;
+        saveLocalRestaurants(getLocalRestaurants().filter((r) => keep(r.shopId || r.id || '', r.storeSlug || '')));
+        setLocalRestaurants(getLocalRestaurants());
+        setFirestoreShops((prev) => prev.filter((x) => keep(x.id, x.storeSlug || '')));
+        setServerStores((prev) => prev.filter((x) => keep(x.shopId, x.storeSlug)));
+        setFirestoreCreds((prev) => prev.filter((x) => x.shopId !== row.shopId));
+      }
+      showToast(`تم حذف ${targets.length} مطعم نهائياً بالجيميل ده`);
+      setEmailDelOpen(false);
+      setEmailDelValue('');
+    } catch {
+      showToast('تعذر الحذف. تأكد من دخولك بإيميل الأدمن وحاول تاني');
+    } finally {
+      setEmailDelBusy(false);
     }
   };
 
@@ -1293,7 +1352,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
               </span>
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#DCFCE7] dark:bg-[#173323] text-[#14532D] dark:text-[#BBF7D0] text-[10px] font-extrabold">
                 <span className="w-1.5 h-1.5 rounded-full bg-[#15803D] animate-pulse" />
-                مزامنة فورية · {new Date(lastSyncedAt).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                مزامنة فورية · {new Date(lastSyncedAt).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true })}
               </span>
             </div>
             <div className="text-xs font-mono text-[#4B5B52] dark:text-[#A3B5AA] truncate" dir="ltr">
@@ -1463,7 +1522,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                             </span>
                           )}
                           <span className="text-[#4B5B52] dark:text-[#A3B5AA] font-bold" dir="rtl">
-                            {row.createdAt > 0 ? `· سجّل ${new Intl.DateTimeFormat('ar-EG', { timeZone: 'Africa/Cairo', hour: 'numeric', minute: '2-digit' }).format(new Date(row.createdAt))}` : ''}
+                            {row.createdAt > 0 ? `· سجّل ${new Intl.DateTimeFormat('ar-EG', { timeZone: 'Africa/Cairo', hour: 'numeric', minute: '2-digit', hour12: true }).format(new Date(row.createdAt))}` : ''}
                           </span>
                         </div>
                       </div>
@@ -1496,7 +1555,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                             : 'text-[#4B5B52] dark:text-[#A3B5AA]'
                         }`}
                       >
-                        متبقي {row.daysLeft} يوم · {row.subscriptionDateFormatted}
+                        {row.isDemo
+                          ? `ديمو — مفتوح للعرض · ${row.subscriptionDateFormatted}`
+                          : `متبقي ${row.daysLeft} يوم · ${row.subscriptionDateFormatted}`}
                       </span>
                     </div>
                   </div>
@@ -1520,7 +1581,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                         <span className="font-bold text-[#4B5B52] dark:text-[#A3B5AA] shrink-0">كلمة السر:</span>
                         <div className="inline-flex items-center gap-1.5">
                           <span dir="ltr" className="font-mono font-bold text-[#14201A] dark:text-[#E8F2EB]">
-                            {showPass ? row.password || 'مشفرة بالخادم' : '••••••'}
+                            {showPass ? row.password || 'محفوظ كـ hash (مش بيتشاف)' : '••••••'}
                           </span>
                           <button
                             type="button"
@@ -1666,7 +1727,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                       onClick={() => void handleSubscriptionAction(row, 'trial')}
                       className="py-2 px-2.5 rounded-xl bg-[#FEF9C3] hover:bg-[#FACC15] text-[#14201A] font-extrabold text-[11px] text-center transition-colors"
                     >
-                      تجربة 7 أيام (0 ج)
+                      تجربة 48 ساعة (0 ج)
                     </button>
                     <button
                       type="button"
@@ -1731,6 +1792,19 @@ export const AdminPage: React.FC<AdminPageProps> = ({
             <p className="text-xs font-bold text-[#4B5B52] dark:text-[#A3B5AA] leading-relaxed">
               هيتمسح المطعم بالمنيو والأصناف والطلبات وبيانات الدخول بتاعته من كل مكان.
             </p>
+            <div className="space-y-1.5">
+              <div className="text-xs font-extrabold text-[#14201A] dark:text-[#E8F2EB]">
+                اكتب اسم المطعم عشان تأكد: <span className="text-rose-600">{deleteTarget.nameAr}</span>
+              </div>
+              <input
+                data-testid="delete-confirm-input"
+                value={deleteConfirmText}
+                onChange={(e) => setDeleteConfirmText(e.target.value)}
+                placeholder={deleteTarget.nameAr}
+                autoComplete="off"
+                className="w-full rounded-xl border border-rose-200 dark:border-rose-900 bg-transparent px-3 py-2.5 text-sm font-bold"
+              />
+            </div>
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
@@ -1742,11 +1816,71 @@ export const AdminPage: React.FC<AdminPageProps> = ({
               </button>
               <button
                 type="button"
-                disabled={deleting}
+                data-testid="delete-confirm-btn"
+                disabled={deleting || deleteConfirmText.trim() !== (deleteTarget.nameAr || '').trim()}
                 onClick={() => void handleConfirmDelete()}
                 className="gz-delete-btn gz-delete-solid disabled:opacity-40"
               >
                 {deleting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4 gz-delete-icon" />}
+                احذف نهائياً
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <button
+        type="button"
+        data-testid="delete-by-email-btn"
+        onClick={() => setEmailDelOpen(true)}
+        className="fixed bottom-4 left-4 z-40 rounded-full bg-rose-600 text-white text-xs font-black px-4 py-3 shadow-lg no-print flex items-center gap-1.5"
+      >
+        <Trash2 className="w-4 h-4" />
+        حذف بالجيميل
+      </button>
+      {emailDelOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm no-print" onClick={() => !emailDelBusy && setEmailDelOpen(false)}>
+          <div dir="rtl" onClick={(e) => e.stopPropagation()} className="w-full max-w-sm rounded-3xl bg-white dark:bg-[#18231C] border border-rose-200 dark:border-rose-900 p-5 space-y-3 shadow-2xl">
+            <div className="font-black text-[16px] text-[#14201A] dark:text-[#E8F2EB]">حذف كل مطاعم جيميل معين نهائياً</div>
+            <p className="text-xs font-bold text-[#4B5B52] dark:text-[#A3B5AA] leading-relaxed">
+              اكتب الجيميل بالظبط. هيتمسح كل مطعم مسجل بيه (المنيو والأصناف والطلبات وبيانات الدخول) وبعدها نفس الجيميل يقدر يسجل من جديد.
+            </p>
+            <input
+              type="email"
+              dir="ltr"
+              value={emailDelValue}
+              onChange={(e) => setEmailDelValue(e.target.value)}
+              placeholder="name@gmail.com"
+              className="w-full rounded-xl border border-[#CFE3D5] dark:border-[#2C3D32] bg-transparent px-3 py-2.5 text-sm font-bold"
+            />
+            {emailDelValue.includes('@') && (
+              <div className="rounded-xl bg-rose-50 dark:bg-rose-950/40 p-3 text-xs font-extrabold text-rose-700 dark:text-rose-300 space-y-1">
+                {emailDelMatches.length === 0 ? (
+                  <div>مفيش مطاعم بالجيميل ده</div>
+                ) : (
+                  <>
+                    <div>هيتم حذف {emailDelMatches.length} مطعم:</div>
+                    {emailDelMatches.map((r) => (
+                      <div key={r.shopId}>• {r.nameAr} ({r.storeSlug})</div>
+                    ))}
+                  </>
+                )}
+              </div>
+            )}
+            <div className="grid grid-cols-2 gap-2">
+              <button type="button" disabled={emailDelBusy} onClick={() => setEmailDelOpen(false)} className="py-2.5 rounded-xl border border-[#CFE3D5] dark:border-[#2C3D32] font-extrabold text-sm">
+                إلغاء
+              </button>
+              <button
+                type="button"
+                data-testid="delete-by-email-confirm"
+                disabled={emailDelBusy || emailDelMatches.length === 0}
+                onClick={() => {
+                  if (window.confirm(`تأكيد أخير: حذف ${emailDelMatches.length} مطعم نهائياً؟ مش هتقدر ترجعهم.`)) void handleDeleteByEmail();
+                }}
+                className="gz-delete-btn gz-delete-solid disabled:opacity-40"
+              >
+                {emailDelBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4 gz-delete-icon" />}
                 احذف نهائياً
               </button>
             </div>

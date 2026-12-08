@@ -14,6 +14,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
+import { findLocalRestaurantBySlugOrShopId } from '../utils/storeRegistry';
 import { resolveDishPhotoClient } from '../utils/dishPhotoResolver';
 import { sortProductsCulinary } from '../utils/menuSorting';
 import {
@@ -84,7 +85,7 @@ export async function getOwnerShops(ownerId: string): Promise<Shop[]> {
   try {
     const q = query(collection(db, 'shops'), where('ownerId', '==', ownerId));
     const snap = await getDocs(q);
-    return snap.docs.map((d) => d.data() as Shop);
+    return snap.docs.map((d) => withTemplateOverlay(d.data() as Shop));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
@@ -142,81 +143,212 @@ export async function getAllStoreCredentials(): Promise<StoreCredentialRecord[]>
 
 const PRODUCT_BATCH_SIZE = 9;
 
-export async function createShopWithProducts(
-  shopData: Omit<Shop, 'id' | 'createdAt' | 'updatedAt' | 'subscriptionStatus' | 'trialEndsAt'>,
-  extractedItems: ExtractedMenuItem[] = []
-): Promise<{ shop: Shop; products: Product[] }> {
-  const shopId = generateId('shop');
-  const path = `shops/${shopId}`;
-  const trialEndsAt = Date.now() + 7 * 24 * 60 * 60 * 1000;
+type ShopDraft = Omit<Shop, 'id' | 'createdAt' | 'updatedAt' | 'subscriptionStatus' | 'trialEndsAt'>;
+
+const TRIAL_DURATION_MS = 48 * 60 * 60 * 1000;
+
+function cleanShopBranches(branches: Shop['branches']): NonNullable<Shop['branches']> {
+  return (branches || [])
+    .slice(0, 20)
+    .map((b, i) => ({
+      name: (b?.name || `الفرع ${i + 1}`).trim().slice(0, 60),
+      city: (b?.city || '').trim().slice(0, FIELD_LIMITS.CITY_MAX),
+      address: (b?.address || '').trim().slice(0, FIELD_LIMITS.ADDRESS_MAX),
+      ...(b?.phone ? { phone: String(b.phone).replace(/[^0-9+\s\-/،,]/g, '').trim().slice(0, 60) } : {}),
+      workFrom: (b?.workFrom || '').slice(0, 30),
+      workTo: (b?.workTo || '').slice(0, 30),
+      workDays: (b?.workDays || []).slice(0, 7),
+      googleMapsUrl: (b?.googleMapsUrl || '').trim().slice(0, FIELD_LIMITS.MAPS_URL_MAX),
+      ...(typeof b?.latitude === 'number' &&
+      Number.isFinite(b.latitude) &&
+      b.latitude >= -90 &&
+      b.latitude <= 90
+        ? { latitude: Number(b.latitude.toFixed(6)) }
+        : {}),
+      ...(typeof b?.longitude === 'number' &&
+      Number.isFinite(b.longitude) &&
+      b.longitude >= -180 &&
+      b.longitude <= 180
+        ? { longitude: Number(b.longitude.toFixed(6)) }
+        : {}),
+    }))
+    // The main branch (index 0) always stays; empty extra branches drop out.
+    .filter((b, i) => i === 0 || b.city || b.address);
+}
+
+function buildShopCoreFields(
+  shopData: ShopDraft,
+  shopId: string,
+  trialEndsAt: number
+): Record<string, unknown> {
   const derivedSlug =
     normalizeStoreSlug(shopData.storeSlug || '') ||
     normalizeStoreSlug(shopData.nameEn || '') ||
     shopId;
+  return {
+    id: shopId,
+    ownerId: shopData.ownerId,
+    storeSlug: derivedSlug.slice(0, FIELD_LIMITS.SLUG_MAX),
+    nameAr: (shopData.nameAr || 'متجري').trim().slice(0, FIELD_LIMITS.NAME_AR_MAX),
+    nameEn: (shopData.nameEn || '').trim().slice(0, FIELD_LIMITS.NAME_EN_MAX),
+    country: (shopData.country || 'مصر').trim().slice(0, FIELD_LIMITS.COUNTRY_MAX),
+    menuLanguage: (shopData.menuLanguage || 'العربية').slice(0, 30),
+    branchCount: (shopData.branchCount || 'فرع واحد').slice(0, 40),
+    ...(shopData.branches && shopData.branches.length > 0
+      ? { branches: cleanShopBranches(shopData.branches) }
+      : {}),
+    city: (shopData.city || '').trim().slice(0, FIELD_LIMITS.CITY_MAX),
+    address: (shopData.address || '').trim().slice(0, FIELD_LIMITS.ADDRESS_MAX),
+    workFrom: (shopData.workFrom || '4م').slice(0, 30),
+    workTo: (shopData.workTo || '2ص').slice(0, 30),
+    workDays: (shopData.workDays || []).slice(0, 7),
+    themeColor: (shopData.themeColor || 'برتقالي').slice(0, 30),
+    themeMode: shopData.themeMode === 'dark' ? 'dark' : 'light',
+    menuTemplate: toFirestoreTemplateId(shopData.menuTemplate),
+    logoUrl: (shopData.logoUrl || '').slice(0, FIELD_LIMITS.LOGO_URL_MAX),
+    showLogoOnItems: Boolean(shopData.showLogoOnItems),
+    acceptOrders: Boolean(shopData.acceptOrders),
+    paymentMethods: (shopData.paymentMethods || ['نقداً']).slice(0, 10),
+    bio: (shopData.bio || '').trim().slice(0, FIELD_LIMITS.BIO_MAX),
+    whatsapp: (shopData.whatsapp || '').trim().slice(0, FIELD_LIMITS.PHONE_MAX),
+    facebookUrl: (shopData.facebookUrl || '').trim().slice(0, FIELD_LIMITS.SOCIAL_URL_MAX),
+    instagramUrl: (shopData.instagramUrl || '').trim().slice(0, FIELD_LIMITS.SOCIAL_URL_MAX),
+    tiktokUrl: (shopData.tiktokUrl || '').trim().slice(0, FIELD_LIMITS.SOCIAL_URL_MAX),
+    googleMapsUrl: (shopData.googleMapsUrl || '').trim().slice(0, FIELD_LIMITS.MAPS_URL_MAX),
+    ...(typeof shopData.latitude === 'number' &&
+    Number.isFinite(shopData.latitude) &&
+    shopData.latitude >= -90 &&
+    shopData.latitude <= 90
+      ? { latitude: Number(shopData.latitude.toFixed(6)) }
+      : {}),
+    ...(typeof shopData.longitude === 'number' &&
+    Number.isFinite(shopData.longitude) &&
+    shopData.longitude >= -180 &&
+    shopData.longitude <= 180
+      ? { longitude: Number(shopData.longitude.toFixed(6)) }
+      : {}),
+    googleAdsId: (shopData.googleAdsId || '').trim().slice(0, FIELD_LIMITS.ADS_ID_MAX),
+    googleAdsConversionLabel: (shopData.googleAdsConversionLabel || '').trim().slice(0, FIELD_LIMITS.ADS_ID_MAX),
+    coverImage: (shopData.coverImage || '').trim().slice(0, FIELD_LIMITS.COVER_IMAGE_MAX),
+    isOpen: true,
+    subscriptionStatus: 'trial',
+    approvedByAdmin: false,
+    plan: (shopData.plan || 'تجريبي 48 ساعة').slice(0, 40),
+    trialEndsAt,
+    deliveryFee: Math.max(0, Number(shopData.deliveryFee) || 0),
+    freeDelivery: Boolean(shopData.freeDelivery),
+    freeDeliveryMinOrder: Math.max(0, Number(shopData.freeDeliveryMinOrder) || 0),
+    deliveryTime: (shopData.deliveryTime || '30-45 دقيقة').slice(0, FIELD_LIMITS.DELIVERY_TIME_MAX),
+    enableServiceFee: Boolean(shopData.enableServiceFee),
+    serviceFeePct: Math.max(0, Number(shopData.serviceFeePct) || 0),
+    enableVat: Boolean(shopData.enableVat),
+    vatPct: Math.max(0, Number(shopData.vatPct) || 0),
+    enablePackagingFee: Boolean(shopData.enablePackagingFee),
+    packagingFee: Math.max(0, Number(shopData.packagingFee) || 0),
+  };
+}
+
+function buildProductCoreFields(
+  item: ExtractedMenuItem,
+  idx: number,
+  shopId: string,
+  ownerId: string
+): Record<string, unknown> {
+  const cleanPrice =
+    Number.isFinite(Number(item.price)) && Number(item.price) >= 0 ? Number(item.price) : 0;
+  const cleanCat = (item.category || 'أصناف متنوعة').trim().slice(0, FIELD_LIMITS.CATEGORY_MAX);
+  const cleanName = item.name.trim().slice(0, FIELD_LIMITS.PRODUCT_NAME_MAX);
+  const cleanImage =
+    (item.imageUrl || '').trim().slice(0, 40000) ||
+    resolveDishPhotoClient(cleanName, '').slice(0, 40000);
+
+  const prodData: Record<string, unknown> = {
+    id: generateId('prod'),
+    shopId,
+    shopOwnerId: ownerId,
+    name: cleanName,
+    category: cleanCat,
+    price: cleanPrice,
+    description: (item.description || '').trim().slice(0, FIELD_LIMITS.DESCRIPTION_MAX),
+    imageUrl: cleanImage,
+    barcode: '',
+    available: true,
+    variants: (item.variants || []).slice(0, 20),
+    sortOrder: typeof item.sortOrder === 'number' ? item.sortOrder : idx,
+    isOffer: Boolean(item.isOffer),
+  };
+  if (item.isOffer && Number(item.originalPrice) > 0) {
+    prodData.originalPrice = Number(item.originalPrice);
+  }
+  if (item.isOffer && item.offerLabel) {
+    prodData.offerLabel = item.offerLabel.trim().slice(0, FIELD_LIMITS.OFFER_LABEL_MAX);
+  }
+  return prodData;
+}
+
+function coreToProduct(core: Record<string, unknown>): Product {
+  return {
+    id: String(core.id),
+    shopId: String(core.shopId),
+    shopOwnerId: String(core.shopOwnerId),
+    name: String(core.name || ''),
+    category: String(core.category || ''),
+    price: Number(core.price) || 0,
+    description: String(core.description || ''),
+    imageUrl: String(core.imageUrl || ''),
+    barcode: '',
+    available: true,
+    variants: (core.variants as string[]) || [],
+    sortOrder: Number(core.sortOrder),
+    isOffer: Boolean(core.isOffer),
+    originalPrice: core.originalPrice !== undefined ? Number(core.originalPrice) : undefined,
+    offerLabel: core.offerLabel ? String(core.offerLabel) : undefined,
+  };
+}
+
+/**
+ * Build the shop and its products fully client-side, without Firestore.
+ * Fallback for when Firestore rejects the write (for example signups whose
+ * email is not verified yet), so a new restaurant can always finish onboarding.
+ */
+export function createLocalShopWithProducts(
+  shopData: ShopDraft,
+  extractedItems: ExtractedMenuItem[] = []
+): { shop: Shop; products: Product[] } {
+  const shopId = generateId('shop');
+  const trialEndsAt = Date.now() + TRIAL_DURATION_MS;
+  const now = Date.now();
+  const shop = {
+    ...buildShopCoreFields(shopData, shopId, trialEndsAt),
+    createdAt: now,
+    updatedAt: now,
+  } as unknown as Shop;
+  const products = extractedItems.map((item, idx) =>
+    coreToProduct(buildProductCoreFields(item, idx, shopId, shopData.ownerId))
+  );
+  return { shop, products: sortProductsCulinary(products) };
+}
+
+export async function createShopWithProducts(
+  shopData: ShopDraft,
+  extractedItems: ExtractedMenuItem[] = []
+): Promise<{ shop: Shop; products: Product[] }> {
+  const shopId = generateId('shop');
+  const path = `shops/${shopId}`;
+  const trialEndsAt = Date.now() + TRIAL_DURATION_MS;
 
   try {
     const cleanShop: Record<string, unknown> = {
-      id: shopId,
-      ownerId: shopData.ownerId,
-      storeSlug: derivedSlug.slice(0, FIELD_LIMITS.SLUG_MAX),
-      nameAr: (shopData.nameAr || 'متجري').trim().slice(0, FIELD_LIMITS.NAME_AR_MAX),
-      nameEn: (shopData.nameEn || '').trim().slice(0, FIELD_LIMITS.NAME_EN_MAX),
-      country: (shopData.country || 'مصر').trim().slice(0, FIELD_LIMITS.COUNTRY_MAX),
-      menuLanguage: (shopData.menuLanguage || 'العربية').slice(0, 30),
-      branchCount: (shopData.branchCount || 'فرع واحد').slice(0, 40),
-      city: (shopData.city || '').trim().slice(0, FIELD_LIMITS.CITY_MAX),
-      address: (shopData.address || '').trim().slice(0, FIELD_LIMITS.ADDRESS_MAX),
-      workFrom: (shopData.workFrom || '4م').slice(0, 30),
-      workTo: (shopData.workTo || '2ص').slice(0, 30),
-      workDays: (shopData.workDays || []).slice(0, 7),
-      themeColor: (shopData.themeColor || 'برتقالي').slice(0, 30),
-      themeMode: shopData.themeMode === 'dark' ? 'dark' : 'light',
-      menuTemplate: toFirestoreTemplateId(shopData.menuTemplate),
-      logoUrl: (shopData.logoUrl || '').slice(0, FIELD_LIMITS.LOGO_URL_MAX),
-      showLogoOnItems: Boolean(shopData.showLogoOnItems),
-      acceptOrders: Boolean(shopData.acceptOrders),
-      paymentMethods: (shopData.paymentMethods || ['نقداً']).slice(0, 10),
-      bio: (shopData.bio || '').trim().slice(0, FIELD_LIMITS.BIO_MAX),
-      whatsapp: (shopData.whatsapp || '').trim().slice(0, FIELD_LIMITS.PHONE_MAX),
-      facebookUrl: (shopData.facebookUrl || '').trim().slice(0, FIELD_LIMITS.SOCIAL_URL_MAX),
-      instagramUrl: (shopData.instagramUrl || '').trim().slice(0, FIELD_LIMITS.SOCIAL_URL_MAX),
-      tiktokUrl: (shopData.tiktokUrl || '').trim().slice(0, FIELD_LIMITS.SOCIAL_URL_MAX),
-      googleMapsUrl: (shopData.googleMapsUrl || '').trim().slice(0, FIELD_LIMITS.MAPS_URL_MAX),
-      ...(typeof shopData.latitude === 'number' &&
-      Number.isFinite(shopData.latitude) &&
-      shopData.latitude >= -90 &&
-      shopData.latitude <= 90
-        ? { latitude: Number(shopData.latitude.toFixed(6)) }
-        : {}),
-      ...(typeof shopData.longitude === 'number' &&
-      Number.isFinite(shopData.longitude) &&
-      shopData.longitude >= -180 &&
-      shopData.longitude <= 180
-        ? { longitude: Number(shopData.longitude.toFixed(6)) }
-        : {}),
-      googleAdsId: (shopData.googleAdsId || '').trim().slice(0, FIELD_LIMITS.ADS_ID_MAX),
-      googleAdsConversionLabel: (shopData.googleAdsConversionLabel || '').trim().slice(0, FIELD_LIMITS.ADS_ID_MAX),
-      coverImage: (shopData.coverImage || '').trim().slice(0, FIELD_LIMITS.COVER_IMAGE_MAX),
-      isOpen: true,
-      subscriptionStatus: 'trial',
-      approvedByAdmin: false,
-      plan: (shopData.plan || 'تجريبي 7 أيام').slice(0, 40),
-      trialEndsAt,
-      deliveryFee: Math.max(0, Number(shopData.deliveryFee) || 0),
-      freeDelivery: Boolean(shopData.freeDelivery),
-      freeDeliveryMinOrder: Math.max(0, Number(shopData.freeDeliveryMinOrder) || 0),
-      deliveryTime: (shopData.deliveryTime || '30-45 دقيقة').slice(0, FIELD_LIMITS.DELIVERY_TIME_MAX),
-      enableServiceFee: Boolean(shopData.enableServiceFee),
-      serviceFeePct: Math.max(0, Number(shopData.serviceFeePct) || 0),
-      enableVat: Boolean(shopData.enableVat),
-      vatPct: Math.max(0, Number(shopData.vatPct) || 0),
-      enablePackagingFee: Boolean(shopData.enablePackagingFee),
-      packagingFee: Math.max(0, Number(shopData.packagingFee) || 0),
+      ...buildShopCoreFields(shopData, shopId, trialEndsAt),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
-
-    await setDoc(doc(db, 'shops', shopId), cleanShop);
+    // The Firestore rules have no `branches` field: writing it rejects the whole shop and the
+    // signup silently fell back to a local-only copy. Branches live in the public snapshot.
+    const { branches: shopBranches, ...firestoreShop } = cleanShop as Record<string, unknown> & {
+      branches?: Shop['branches'];
+    };
+    await setDoc(doc(db, 'shops', shopId), firestoreShop);
 
     const createdProducts: Product[] = [];
 
@@ -230,66 +362,41 @@ export async function createShopWithProducts(
         chunks.push(indexed.slice(i, i + PRODUCT_BATCH_SIZE));
       }
       for (const chunk of chunks) {
-        const batch = writeBatch(db);
+        const cores: Array<Record<string, unknown>> = [];
         for (const { item, idx } of chunk) {
-          const prodId = generateId('prod');
-          const cleanPrice =
-            Number.isFinite(Number(item.price)) && Number(item.price) >= 0 ? Number(item.price) : 0;
-          const cleanCat = (item.category || 'أصناف متنوعة').trim().slice(0, FIELD_LIMITS.CATEGORY_MAX);
-          const cleanName = item.name.trim().slice(0, FIELD_LIMITS.PRODUCT_NAME_MAX);
-          const cleanImage =
-            (item.imageUrl || '').trim().slice(0, 40000) ||
-            resolveDishPhotoClient(cleanName, cleanCat).slice(0, 40000);
-
-          const prodData: Record<string, unknown> = {
-            id: prodId,
-            shopId,
-            shopOwnerId: shopData.ownerId,
-            name: cleanName,
-            category: cleanCat,
-            price: cleanPrice,
-            description: (item.description || '').trim().slice(0, FIELD_LIMITS.DESCRIPTION_MAX),
-            imageUrl: cleanImage,
-            barcode: '',
-            available: true,
-            variants: (item.variants || []).slice(0, 20),
-            sortOrder: typeof item.sortOrder === 'number' ? item.sortOrder : idx,
-            isOffer: Boolean(item.isOffer),
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          };
-          if (item.isOffer && Number(item.originalPrice) > 0) {
-            prodData.originalPrice = Number(item.originalPrice);
+          try {
+            cores.push(buildProductCoreFields(item, idx, shopId, shopData.ownerId) as unknown as Record<string, unknown>);
+          } catch {
+            // skip an unreadable item instead of losing the whole menu
           }
-          if (item.isOffer && item.offerLabel) {
-            prodData.offerLabel = item.offerLabel.trim().slice(0, FIELD_LIMITS.OFFER_LABEL_MAX);
-          }
-          batch.set(doc(db, 'shops', shopId, 'products', prodId), prodData);
-
-          createdProducts.push({
-            id: prodId,
-            shopId,
-            shopOwnerId: shopData.ownerId,
-            name: cleanName,
-            category: cleanCat,
-            price: cleanPrice,
-            description: String(prodData.description || ''),
-            imageUrl: cleanImage,
-            barcode: '',
-            available: true,
-            variants: (prodData.variants as string[]) || [],
-            sortOrder: Number(prodData.sortOrder),
-            isOffer: Boolean(prodData.isOffer),
-            originalPrice: prodData.originalPrice ? Number(prodData.originalPrice) : undefined,
-            offerLabel: prodData.offerLabel ? String(prodData.offerLabel) : undefined,
-          });
         }
-        await batch.commit();
+        const toRow = (core: Record<string, unknown>) => ({
+          ...core,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        try {
+          const batch = writeBatch(db);
+          for (const core of cores) batch.set(doc(db, 'shops', shopId, 'products', String(core.id)), toRow(core));
+          await batch.commit();
+          for (const core of cores) createdProducts.push(coreToProduct(core as never));
+        } catch {
+          // One bad item must not drop the rest: write them one by one.
+          for (const core of cores) {
+            try {
+              await setDoc(doc(db, 'shops', shopId, 'products', String(core.id)), toRow(core));
+              createdProducts.push(coreToProduct(core as never));
+            } catch {
+              // skipped
+            }
+          }
+        }
       }
     }
 
     const createdShop: Shop = {
       ...(cleanShop as unknown as Shop),
+      ...(shopBranches && shopBranches.length > 0 ? { branches: shopBranches } : {}),
       id: shopId,
       trialEndsAt,
     };
@@ -326,6 +433,7 @@ export async function updateShop(
     if (updates.country !== undefined) allowed.country = updates.country.slice(0, FIELD_LIMITS.COUNTRY_MAX);
     if (updates.menuLanguage !== undefined) allowed.menuLanguage = updates.menuLanguage.slice(0, 30);
     if (updates.branchCount !== undefined) allowed.branchCount = updates.branchCount.slice(0, 40);
+    if (updates.branches !== undefined) allowed.branches = cleanShopBranches(updates.branches);
     if (updates.city !== undefined) allowed.city = updates.city.slice(0, FIELD_LIMITS.CITY_MAX);
     if (updates.address !== undefined) allowed.address = updates.address.slice(0, FIELD_LIMITS.ADDRESS_MAX);
     if (updates.workFrom !== undefined) allowed.workFrom = updates.workFrom.slice(0, 30);
@@ -370,6 +478,15 @@ export async function updateShop(
     if (updates.requestedPlan !== undefined) allowed.requestedPlan = updates.requestedPlan;
     if (updates.paymentNote !== undefined) allowed.paymentNote = updates.paymentNote.slice(0, FIELD_LIMITS.PAYMENT_NOTE_MAX);
     if (updates.deliveryFee !== undefined) allowed.deliveryFee = Math.max(0, Number(updates.deliveryFee) || 0);
+    if (updates.deliveryGovernorate !== undefined) allowed.deliveryGovernorate = String(updates.deliveryGovernorate || '').slice(0, 40);
+    if (updates.deliveryAreas !== undefined) {
+      allowed.deliveryAreas = (Array.isArray(updates.deliveryAreas) ? updates.deliveryAreas : [])
+        .slice(0, 80)
+        .map((a) => ({ name: String(a?.name || '').trim().slice(0, 60), fee: Math.max(0, Math.min(100000, Number(a?.fee) || 0)) }))
+        .filter((a) => a.name);
+    }
+    if (updates.vodafoneCashNumber !== undefined) allowed.vodafoneCashNumber = String(updates.vodafoneCashNumber || '').replace(/[^0-9+]/g, '').slice(0, 20);
+    if (updates.requireWhatsappConfirm !== undefined) allowed.requireWhatsappConfirm = Boolean(updates.requireWhatsappConfirm);
     if (updates.freeDelivery !== undefined) allowed.freeDelivery = Boolean(updates.freeDelivery);
     if (updates.freeDeliveryMinOrder !== undefined) allowed.freeDeliveryMinOrder = Math.max(0, Number(updates.freeDeliveryMinOrder) || 0);
     if (updates.deliveryTime !== undefined) allowed.deliveryTime = updates.deliveryTime.slice(0, FIELD_LIMITS.DELIVERY_TIME_MAX);
@@ -419,7 +536,7 @@ export async function extendTrialShop(shopId: string, days = 7): Promise<void> {
       subscriptionStatus: 'trial',
       approvedByAdmin: true,
       trialEndsAt,
-      plan: 'تجريبي مجاني - 7 أيام',
+      plan: 'تجريبي مجاني - 48 ساعة',
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -490,6 +607,30 @@ export async function saveAdminCustomPin(newPin: string): Promise<void> {
   }
 }
 
+/**
+ * Firestore rules only accept the original template ids, so non-representable ids
+ * (currently 'elegant') are persisted to Firestore under their mapped layout base.
+ * The exact choice lives in the server snapshot and the local restaurant record;
+ * overlay it back so Firestore reads don't revert the picker and the public menu.
+ */
+function withTemplateOverlay(shop: Shop): Shop {
+  try {
+    const localRec = findLocalRestaurantBySlugOrShopId(shop.storeSlug || shop.id);
+    const localTpl = localRec?.shop?.menuTemplate;
+    if (
+      localTpl &&
+      localTpl !== shop.menuTemplate &&
+      toFirestoreTemplateId(localTpl) !== localTpl &&
+      toFirestoreTemplateId(localTpl) === toFirestoreTemplateId(shop.menuTemplate)
+    ) {
+      return { ...shop, menuTemplate: localTpl };
+    }
+  } catch {
+    // local record unavailable - keep Firestore value
+  }
+  return shop;
+}
+
 export function subscribeToShop(
   shopId: string,
   onData: (shop: Shop | null) => void,
@@ -499,7 +640,7 @@ export function subscribeToShop(
   return onSnapshot(
     doc(db, 'shops', shopId),
     (snap) => {
-      onData(snap.exists() ? (snap.data() as Shop) : null);
+      onData(snap.exists() ? withTemplateOverlay(snap.data() as Shop) : null);
     },
     (error) => {
       if (onError) {
@@ -615,45 +756,77 @@ export async function addProductsBatch(
   shopId: string,
   shopOwnerId: string,
   items: ExtractedMenuItem[]
-): Promise<void> {
+): Promise<{ ok: number; failed: number }> {
   const path = `shops/${shopId}/products`;
-  try {
-    const all = items.slice(0, 400);
-    for (let start = 0; start < all.length; start += PRODUCT_BATCH_SIZE) {
-    const batch = writeBatch(db);
-    all.slice(start, start + PRODUCT_BATCH_SIZE).forEach((item, k) => {
-      const idx = start + k;
-      const prodId = generateId('prod');
-      const prodPayload: Record<string, unknown> = {
-        id: prodId,
-        shopId,
-        shopOwnerId,
-        name: item.name.trim().slice(0, FIELD_LIMITS.PRODUCT_NAME_MAX),
-        category: (item.category || 'أصناف متنوعة').trim().slice(0, FIELD_LIMITS.CATEGORY_MAX),
-        price: Number.isFinite(Number(item.price)) && Number(item.price) >= 0 ? Number(item.price) : 0,
-        description: (item.description || '').trim().slice(0, FIELD_LIMITS.DESCRIPTION_MAX),
-        imageUrl: (item.imageUrl || '').trim().slice(0, 40000),
-        barcode: '',
-        available: true,
-        variants: (item.variants || []).slice(0, 20),
-        sortOrder: typeof item.sortOrder === 'number' ? item.sortOrder : idx,
-        isOffer: Boolean(item.isOffer),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      };
-      if (item.isOffer && Number(item.originalPrice) > 0) {
-        prodPayload.originalPrice = Math.max(0, Number(item.originalPrice));
-      }
-      if (item.isOffer && item.offerLabel) {
-        prodPayload.offerLabel = item.offerLabel.trim().slice(0, FIELD_LIMITS.OFFER_LABEL_MAX);
-      }
-      batch.set(doc(db, 'shops', shopId, 'products', prodId), prodPayload);
-    });
-    await batch.commit();
+  const buildPayload = (item: ExtractedMenuItem, idx: number): Record<string, unknown> | null => {
+    const name = String(item.name || '').trim().slice(0, FIELD_LIMITS.PRODUCT_NAME_MAX).trim();
+    if (!name) return null;
+    const category =
+      String(item.category || '').trim().slice(0, FIELD_LIMITS.CATEGORY_MAX).trim() || 'أصناف متنوعة';
+    const priceNum = Number(item.price);
+    const price = Number.isFinite(priceNum) ? Math.min(1000000, Math.max(0, priceNum)) : 0;
+    const so = typeof item.sortOrder === 'number' && Number.isFinite(item.sortOrder) ? item.sortOrder : idx;
+    const variants = (Array.isArray(item.variants) ? item.variants : [])
+      .map((v) => (typeof v === 'string' ? v : String((v as { name?: string; label?: string })?.name ?? (v as { label?: string })?.label ?? '')))
+      .filter((v) => v.trim())
+      .slice(0, 20);
+    const payload: Record<string, unknown> = {
+      id: generateId('prod'),
+      shopId,
+      shopOwnerId,
+      name,
+      category,
+      price,
+      description: String(item.description || '').trim().slice(0, FIELD_LIMITS.DESCRIPTION_MAX),
+      imageUrl: String(item.imageUrl || '').trim().slice(0, 40000),
+      barcode: '',
+      available: true,
+      variants,
+      sortOrder: Math.min(100000, Math.max(0, Math.round(so))),
+      isOffer: Boolean(item.isOffer),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (item.isOffer && Number(item.originalPrice) > 0) {
+      payload.originalPrice = Math.min(1000000, Math.max(0, Number(item.originalPrice)));
     }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    if (item.isOffer && item.offerLabel) {
+      payload.offerLabel = String(item.offerLabel).trim().slice(0, FIELD_LIMITS.OFFER_LABEL_MAX);
+    }
+    return payload;
+  };
+  const payloads = items
+    .slice(0, 400)
+    .map((it, i) => buildPayload(it, i))
+    .filter((p): p is Record<string, unknown> => p !== null);
+  let ok = 0;
+  let failed = items.slice(0, 400).length - payloads.length;
+  let lastError: unknown = null;
+  for (let start = 0; start < payloads.length; start += PRODUCT_BATCH_SIZE) {
+    const group = payloads.slice(start, start + PRODUCT_BATCH_SIZE);
+    try {
+      const batch = writeBatch(db);
+      for (const p of group) batch.set(doc(db, 'shops', shopId, 'products', String(p.id)), p);
+      await batch.commit();
+      ok += group.length;
+    } catch (batchErr) {
+      lastError = batchErr;
+      // One bad item must not drop the other eight: retry them one by one.
+      for (const p of group) {
+        try {
+          await setDoc(doc(db, 'shops', shopId, 'products', String(p.id)), p);
+          ok += 1;
+        } catch (e) {
+          failed += 1;
+          lastError = e;
+        }
+      }
+    }
   }
+  if (ok === 0 && payloads.length > 0 && lastError) {
+    handleFirestoreError(lastError, OperationType.WRITE, path);
+  }
+  return { ok, failed };
 }
 
 export async function updateProduct(
@@ -697,7 +870,7 @@ export async function backfillShopMissingPhotos(shopId: string): Promise<number>
       const batch = writeBatch(db);
       for (const d of missing.slice(i, i + 400)) {
         const data = d.data() as Product;
-        const resolvedUrl = resolveDishPhotoClient(data.name, data.category).slice(0, 40000);
+        const resolvedUrl = resolveDishPhotoClient(data.name, '').slice(0, 40000);
         batch.update(doc(db, 'shops', shopId, 'products', d.id), {
           imageUrl: resolvedUrl,
           updatedAt: serverTimestamp(),
@@ -920,4 +1093,26 @@ export async function adminDeleteShopFully(shopId: string): Promise<void> {
     // may not exist
   }
   await deleteDoc(doc(db, 'shops', shopId));
+}
+
+
+// A shop saved only locally (its Firestore create was refused earlier) has no Firestore document,
+// so every product write is rejected by the rules. Create the document once, then products work.
+export async function ensureFirestoreShop(shop: Shop): Promise<boolean> {
+  try {
+    const ref = doc(db, 'shops', shop.id);
+    const snap = await getDoc(ref);
+    if (snap.exists()) return true;
+    const core = buildShopCoreFields(
+      shop as unknown as ShopDraft,
+      shop.id,
+      Number(shop.trialEndsAt) || Date.now() + TRIAL_DURATION_MS
+    );
+    delete (core as Record<string, unknown>).branches;
+    await setDoc(ref, { ...core, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+    return true;
+  } catch (error) {
+    console.warn('ensureFirestoreShop failed', error);
+    return false;
+  }
 }

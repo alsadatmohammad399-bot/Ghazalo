@@ -25,6 +25,7 @@ interface ChefAiAssistantProps {
   onAddToCart: (product: Product) => void;
   onOpenProductDetail: (product: Product) => void;
   hasBottomDock?: boolean;
+  dockRow?: boolean;
   pendingQuestion?: { id: string; text: string } | null;
   onPendingQuestionHandled?: () => void;
   variant?: 'royal' | 'emerald';
@@ -68,6 +69,7 @@ export const ChefAiAssistant: React.FC<ChefAiAssistantProps> = ({
   onAddToCart,
   onOpenProductDetail,
   hasBottomDock = true,
+  dockRow = false,
   pendingQuestion = null,
   onPendingQuestionHandled,
   variant = 'royal',
@@ -711,11 +713,15 @@ export const ChefAiAssistant: React.FC<ChefAiAssistantProps> = ({
   return (
     <>
       {/* Rotating Invite Bubble above Orbital FAB */}
-      {!isOpen && inviteHint && (
+      {!isOpen && (inviteHint || dockRow) && (
         <div
-          className={`no-print fixed left-4 ${
-            hasBottomDock ? 'bottom-[142px] sm:bottom-24' : 'bottom-24 sm:bottom-24'
-          } z-40 max-w-[220px] px-3.5 py-2 rounded-[14px] rounded-bl-[4px] text-xs font-extrabold shadow-lg pointer-events-none animate-chef-invite ${
+          className={`no-print fixed ${
+            dockRow
+              ? 'left-[62px] bottom-[calc(88px+env(safe-area-inset-bottom))] max-w-[calc(100vw-78px)] px-3 py-1.5 rounded-full truncate'
+              : 'left-4 max-w-[220px] px-3.5 py-2 rounded-[14px] rounded-bl-[4px]'
+          } ${
+            hasBottomDock && !dockRow ? 'bottom-[142px] sm:bottom-24' : dockRow ? '' : 'bottom-24 sm:bottom-24'
+          } z-40 text-xs font-extrabold shadow-lg pointer-events-none ${dockRow ? '' : 'animate-chef-invite'} ${
             isEmerald
               ? darkMode
                 ? 'bg-[#18231C] text-[#E8F2EB] border border-[#2C3D32]'
@@ -725,7 +731,7 @@ export const ChefAiAssistant: React.FC<ChefAiAssistantProps> = ({
                 : 'bg-white text-[#20263A] border border-[#E3DCCB]'
           }`}
         >
-          {inviteHint}
+          {inviteHint ?? tx(isEn, 'عايز تعرف المكونات أو الأسعار؟', 'Ask about ingredients or prices')}
         </div>
       )}
 
@@ -736,9 +742,13 @@ export const ChefAiAssistant: React.FC<ChefAiAssistantProps> = ({
           onClick={() => onOpenChange(true)}
           aria-label={tx(isEn, 'مساعد المنيو الذكي', 'AI Menu Assistant')}
           title={tx(isEn, 'مساعد المنيو الذكي', 'AI Menu Assistant')}
-          className={`no-print chef-fab-orbit fixed left-4 ${
-            hasBottomDock ? 'bottom-[74px] sm:bottom-6' : 'bottom-5 sm:bottom-6'
-          } z-40 w-14 h-14 rounded-full flex items-center justify-center shadow-2xl cursor-pointer transition-transform hover:scale-105 ${
+          className={`no-print chef-fab-orbit fixed ${
+            dockRow
+              ? 'left-3 bottom-[calc(80px+env(safe-area-inset-bottom))] w-11 h-11'
+              : 'left-4 w-14 h-14'
+          } ${
+            hasBottomDock && !dockRow ? 'bottom-[74px] sm:bottom-6' : dockRow ? '' : 'bottom-5 sm:bottom-6'
+          } z-40 rounded-full flex items-center justify-center shadow-2xl cursor-pointer transition-transform hover:scale-105 ${
             isEmerald
               ? darkMode
                 ? 'bg-[#15803D] text-white border border-[#4ADE80]/60 backdrop-blur-md'

@@ -113,3 +113,69 @@ export async function downloadQrPdf(
   doc.text(value.slice(0, 80), 105, 224, { align: 'center' });
   doc.save(filename);
 }
+
+/** Print-ready A4 poster PDF with the restaurant name in Arabic (drawn on a canvas so Arabic text renders correctly). */
+export async function downloadQrPosterPdf(
+  value: string,
+  nameAr: string,
+  filename = 'menu-qr-print.pdf'
+): Promise<void> {
+  try {
+    await document.fonts?.ready;
+  } catch {
+    /* ignore */
+  }
+  const qr = await QRCode.toDataURL(value, {
+    width: 1000,
+    margin: 1,
+    color: { dark: '#111111', light: '#FFFFFF' },
+  });
+  const img = new Image();
+  await new Promise<void>((resolve, reject) => {
+    img.onload = () => resolve();
+    img.onerror = () => reject(new Error('qr'));
+    img.src = qr;
+  });
+  const W = 1240;
+  const H = 1754;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = '#15803D';
+  ctx.lineWidth = 14;
+  ctx.strokeRect(60, 60, W - 120, H - 120);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.direction = 'rtl';
+  const font = (px: number, weight = 800) => `${weight} ${px}px Cairo, Tahoma, Arial, sans-serif`;
+  ctx.fillStyle = '#14201A';
+  let size = 110;
+  const name = (nameAr || '').trim().slice(0, 60);
+  ctx.font = font(size);
+  while (ctx.measureText(name).width > W - 260 && size > 50) {
+    size -= 6;
+    ctx.font = font(size);
+  }
+  ctx.fillText(name, W / 2, 260);
+  ctx.fillStyle = '#15803D';
+  ctx.font = font(78);
+  ctx.fillText('امسح الكود وشوف المنيو', W / 2, 400);
+  ctx.fillStyle = '#374151';
+  ctx.font = font(56, 700);
+  ctx.fillText('واطلب الأوردر من موبايلك', W / 2, 490);
+  const qrSize = 760;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.drawImage(img, (W - qrSize) / 2, 570, qrSize, qrSize);
+  ctx.direction = 'ltr';
+  ctx.fillStyle = '#6B7280';
+  ctx.font = '38px Arial, sans-serif';
+  ctx.fillText(value.replace(/^https?:\/\//, '').slice(0, 70), W / 2, 1450);
+  const jpeg = canvas.toDataURL('image/jpeg', 0.95);
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  doc.addImage(jpeg, 'JPEG', 0, 0, 210, 297);
+  doc.save(filename);
+}

@@ -80,7 +80,7 @@ export function enrichOfferProducts<T extends Product>(products: T[]): (T & { of
     const auto = !p.imageUrl || String(p.imageUrl).startsWith('/src/assets/images/dish_');
     if (auto && items.length > 0) {
       const hit = menuByName.get(norm(items[0].label));
-      if (hit) out.imageUrl = hit.imageUrl || resolveDishPhotoClient(hit.name, hit.category);
+      if (hit) out.imageUrl = hit.imageUrl || resolveDishPhotoClient(hit.name, '');
     }
     return out;
   });

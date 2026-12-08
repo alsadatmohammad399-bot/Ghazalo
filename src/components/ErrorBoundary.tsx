@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertCircle, RefreshCw } from 'lucide-react';
+import { hardReloadOnce, isChunkLoadError } from '../utils/bootRecovery';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -17,6 +18,15 @@ export class ErrorBoundary extends React.Component<
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
     return { hasError: true, errorMessage: error.message || 'حدث خطأ غير متوقع' };
+  }
+
+  componentDidCatch(error: Error): void {
+    // A page opened before a deploy asks for chunk files that no longer exist. That is not a
+    // real error: refresh onto the current build instead of showing a crash card.
+    if (isChunkLoadError(error?.message || '')) {
+      this.setState({ errorMessage: 'تحديث سريع للنسخة الجديدة...' });
+      void hardReloadOnce();
+    }
   }
 
   render() {

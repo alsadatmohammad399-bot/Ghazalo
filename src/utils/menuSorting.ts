@@ -333,3 +333,42 @@ export function sortProductsCulinary(products: Product[]): Product[] {
     return a.name.localeCompare(b.name, 'ar');
   });
 }
+
+/** Keeps the owner's uploaded order: items sorted by their own sortOrder only. */
+export function sortProductsSourceOrder(products: Product[]): Product[] {
+  // The extracted menu ids end in their source line number (pf-001, pf-002 ...). Those numbers are
+  // the PDF order, so sort by them: it holds even when a record arrives from Firestore with an old
+  // sortOrder value and keeps the owner's view identical to the published snapshot.
+  const idNum = (p: Product) => {
+    const m = /(\d+)\s*$/.exec(String(p.id || ''));
+    return m ? parseInt(m[1], 10) : Number.MAX_SAFE_INTEGER;
+  };
+  const numeric = products.filter((p) => idNum(p) !== Number.MAX_SAFE_INTEGER).length;
+  const useIds = products.length > 0 && numeric >= Math.ceil(products.length * 0.9);
+  return [...products].sort((a, b) => {
+    if (useIds) {
+      const d = idNum(a) - idNum(b);
+      if (d !== 0) return d;
+    }
+    const orderA = typeof a.sortOrder === 'number' ? a.sortOrder : Number.MAX_SAFE_INTEGER;
+    const orderB = typeof b.sortOrder === 'number' ? b.sortOrder : Number.MAX_SAFE_INTEGER;
+    if (orderA !== orderB) return orderA - orderB;
+    return a.name.localeCompare(b.name, 'ar');
+  });
+}
+
+/** Category order taken from the first item of each category in the owner's uploaded order. */
+export function sortMenuCategoriesSourceOrder(categories: string[], products: Product[]): string[] {
+  const firstOrder = new Map<string, number>();
+  products.forEach((p, idx) => {
+    const key = p.category;
+    if (!key || firstOrder.has(key)) return;
+    firstOrder.set(key, typeof p.sortOrder === 'number' ? p.sortOrder : idx);
+  });
+  return [...categories].sort((a, b) => {
+    const oa = firstOrder.has(a) ? (firstOrder.get(a) as number) : Number.MAX_SAFE_INTEGER;
+    const ob = firstOrder.has(b) ? (firstOrder.get(b) as number) : Number.MAX_SAFE_INTEGER;
+    if (oa !== ob) return oa - ob;
+    return a.localeCompare(b, 'ar');
+  });
+}

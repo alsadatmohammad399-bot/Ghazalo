@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { DEMO_PROJECTS } from '../data/demoProjects';
 import { buildFallbackStoreForSlug, findDemoStoreBySlug } from '../data/stores';
@@ -9,10 +9,11 @@ import {
   subscribeToShop,
 } from '../services/firestoreService';
 import type { Order, Product, Shop } from '../types';
-import { fetchPublicStoreSnapshot } from '../utils/menuLink';
+import { fetchPublicStoreSnapshot, isPublicStoreDeleted } from '../utils/menuLink';
 import {
   findLocalRestaurantBySlugOrShopId,
   getStoredAuthSession,
+  tokenBelongsToShop,
   safeJsonParse,
 } from '../utils/storeRegistry';
 import { StorefrontPage } from './StorefrontPage';
@@ -100,6 +101,7 @@ export const MenuPage: React.FC<MenuPageProps> = ({
     };
   }, [paramSlug, location.pathname, location.search]);
 
+  const [isDeletedShop, setIsDeletedShop] = useState(false);
   const [resolvedState, setResolvedState] = useState<{
     shop: Shop;
     products: Product[];
@@ -215,6 +217,11 @@ export const MenuPage: React.FC<MenuPageProps> = ({
     }
 
     const resolveRemote = async () => {
+      if (await isPublicStoreDeleted(resolvedSlug)) {
+        if (!active) return;
+        setIsDeletedShop(true);
+        return;
+      }
       const [fsShopRes, snapRes] = await Promise.allSettled([
         findShopBySlugOrId(resolvedSlug),
         fetchPublicStoreSnapshot(resolvedSlug),
@@ -368,7 +375,91 @@ export const MenuPage: React.FC<MenuPageProps> = ({
   const storedSession = getStoredAuthSession();
   const hasOwnerSession = Boolean(storedSession.token && storedSession.lastStore);
 
+  const ownerSlug = resolvedState.shop.storeSlug || resolvedSlug || '';
+  const showOwnerEntry =
+    Boolean(ownerSlug) &&
+    !resolvedState.isLoading &&
+    new URLSearchParams(location.search).get('explore') !== '1' &&
+    !DEMO_PROJECTS.some((d) => d.shop.id === resolvedState.shop.id) &&
+    !findDemoStoreBySlug(resolvedState.shop.storeSlug || resolvedState.shop.id);
+  const ownerHref = `/login?owner=${encodeURIComponent(ownerSlug)}`;
+  // The أكل templates (the platform default, and charcoal) already close the page with their own QR
+  // card and a footer that carries the address, the map link and the phone. The app-level map block
+  // and the empty owner strip below them added ~500px of unstyled page background after that footer,
+  // which on the dark charcoal skin is a big black band under the last cards.
+  const tplRaw = String(resolvedState.shop.menuTemplate || '').toLowerCase();
+  const effectiveTpl = tplRaw === '' || tplRaw === 'classic' ? 'akeel' : tplRaw;
+  const templateHasOwnFooter = effectiveTpl === 'akeel' || effectiveTpl === 'akeelcharcoal';
+  const ownerMode = new URLSearchParams(location.search).get('owner') === '1';
+  const isOwnerDeviceRaw =
+    Boolean(storedSession.token) &&
+    tokenBelongsToShop(storedSession.token, storedSession.lastStore, [ownerSlug, resolvedState.shop.id]);
+  // The plain /menu/<shop> link is ALWAYS the customer view, even on the owner's own logged-in phone.
+  // Owner tools show only when the owner explicitly opens the link with ?owner=1.
+  const customerView = !ownerMode;
+  const setCustomerView = (v: boolean) => {
+    if (v) navigate(`/menu/${encodeURIComponent(ownerSlug)}`, { replace: true });
+  };
+  // Owner-only chrome (owner bar, dashboard back button) never shows in customer view.
+  const isOwnerDevice = isOwnerDeviceRaw && !customerView;
+  const ownerTapRef = useRef({ n: 0, t: 0 });
+  // Old ?owner=1 links: nothing shows to visitors, anonymous visitors are sent straight to the owner login.
+  useEffect(() => {
+    // Visitors without a real owner token for THIS shop never see owner screens: just drop the param.
+    if (ownerMode && showOwnerEntry && !isOwnerDevice) navigate(`/menu/${encodeURIComponent(ownerSlug)}`, { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ownerMode, showOwnerEntry, isOwnerDevice]);
+
+  const viewOnlyMenu =
+    new URLSearchParams(location.search).get('explore') === '1' ||
+    DEMO_PROJECTS.some((d) => d.shop.id === resolvedState.shop.id) ||
+    Boolean(findDemoStoreBySlug(resolvedState.shop.storeSlug || resolvedState.shop.id));
+
+  if (isDeletedShop) {
+    return (
+      <div dir="rtl" className="min-h-screen flex items-center justify-center p-6 bg-[#F6EFE2] text-[#2A1D10]" data-testid="deleted-shop">
+        <div className="text-center space-y-2">
+          <div className="text-5xl">🍽</div>
+          <div className="text-xl font-black">المطعم ده اتحذف</div>
+          <div className="text-sm font-bold opacity-70">الرابط ده مبقاش شغال.</div>
+        </div>
+      </div>
+    );
+  }
+
   return (
+    <>
+    {showOwnerEntry && isOwnerDevice && (
+      <div dir="rtl" className="sticky top-0 z-[60] bg-[#111827] text-white px-3 py-2.5 shadow-lg">
+        <div className="text-[11px] font-bold text-center mb-1.5 opacity-80">أنت داخل كصاحب المطعم</div>
+        <div className="flex flex-wrap gap-2 justify-center">
+          <a href={`/dashboard/${ownerSlug}`} className="bg-[#FACC15] text-black font-black text-sm px-4 py-2 rounded-full">⚙️ لوحة التحكم</a>
+          <a href={`/dashboard/${ownerSlug}?settings=delivery`} className="bg-white text-black font-black text-sm px-4 py-2 rounded-full">🚚 سعر التوصيل والمناطق</a>
+          <button type="button" onClick={() => setCustomerView(true)} className="bg-[#16A34A] text-white font-black text-sm px-4 py-2 rounded-full">👁 عرض كزبون (خروج من وضع المالك)</button>
+        </div>
+      </div>
+    )}
+    {showOwnerEntry && isOwnerDeviceRaw && customerView && (
+      <div dir="rtl" className="flex justify-start px-3 pt-2 pb-0 bg-transparent">
+        <a
+          onClick={(e) => {
+            // Instant in-app navigation (no page reload / splash) when the SPA router is available.
+            if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+            e.preventDefault();
+            try {
+              window.history.pushState({}, '', `/dashboard/${ownerSlug}`);
+              window.dispatchEvent(new PopStateEvent('popstate'));
+            } catch {
+              window.location.href = `/dashboard/${ownerSlug}`;
+            }
+          }}
+          href={`/dashboard/${ownerSlug}`}
+          className="text-[11px] font-extrabold px-3 py-1 rounded-full border border-[#86EFAC] bg-[#DCFCE7] text-[#14532D]"
+        >
+          ⚙️ لوحة التحكم
+        </a>
+      </div>
+    )}
     <StorefrontPage
       shop={resolvedState.shop}
       products={resolvedState.products}
@@ -380,21 +471,72 @@ export const MenuPage: React.FC<MenuPageProps> = ({
       darkMode={darkMode}
       onToggleDarkMode={onToggleDarkMode}
       onOrderPlaced={(newOrder) => savePublicLocalOrder(resolvedState.shop.id, newOrder)}
-      viewOnly={
-        new URLSearchParams(location.search).get('explore') === '1' ||
-        DEMO_PROJECTS.some((d) => d.shop.id === resolvedState.shop.id) ||
-        Boolean(findDemoStoreBySlug(resolvedState.shop.storeSlug || resolvedState.shop.id))
+      viewOnly={viewOnlyMenu}
+      trackAnalytics={
+        !viewOnlyMenu &&
+        !isOwnerDevice &&
+        !resolvedState.isLoading &&
+        !resolvedState.isFallbackMenu &&
+        Boolean(resolvedState.shop.id)
       }
       onBack={() => {
         if (new URLSearchParams(location.search).get('explore') === '1') {
           navigate('/explore');
-        } else if (hasOwnerSession) {
-          navigate(`/dashboard/${storedSession.lastStore}`);
+        } else if (isOwnerDevice) {
+          navigate(`/dashboard/${ownerSlug}`);
         } else {
           navigate('/');
         }
       }}
-      backLabel={new URLSearchParams(location.search).get('explore') === '1' ? 'استكشاف المطاعم' : hasOwnerSession ? 'لوحة التحكم' : 'الرئيسية'}
+      backLabel={new URLSearchParams(location.search).get('explore') === '1' ? 'استكشاف المطاعم' : isOwnerDevice ? 'لوحة التحكم' : 'الرئيسية'}
     />
+    {showOwnerEntry && !templateHasOwnFooter && (String(resolvedState.shop.address || '').trim() || String(resolvedState.shop.city || '').trim()) && (
+      <div dir="rtl" className="px-4 pt-6 max-w-3xl mx-auto">
+        <div className="text-base font-extrabold mb-2">📍 موقعنا</div>
+        <div className="text-sm font-semibold opacity-80 mb-2">
+          {[resolvedState.shop.address, resolvedState.shop.city].filter(Boolean).join(' - ')}
+        </div>
+        <iframe
+          title="map"
+          loading="lazy"
+          className="w-full rounded-2xl border-0"
+          style={{ height: 220 }}
+          src={`https://maps.google.com/maps?q=${encodeURIComponent([resolvedState.shop.address, resolvedState.shop.city, 'مصر'].filter(Boolean).join(' '))}&z=16&output=embed`}
+        />
+        {resolvedState.shop.googleMapsUrl && (
+          <a href={resolvedState.shop.googleMapsUrl} target="_blank" rel="noreferrer" className="inline-block mt-2 text-sm font-extrabold underline">
+            افتح في خرائط جوجل
+          </a>
+        )}
+      </div>
+    )}
+    {showOwnerEntry && (
+      <div dir="rtl" className="-mt-8 px-4 pt-0 pb-0 text-center bg-transparent">
+        {isOwnerDevice ? (
+          <a
+            href={`/dashboard/${ownerSlug}`}
+            className="inline-block border-2 border-current rounded-full px-5 py-2.5 text-sm font-extrabold opacity-80"
+          >
+            🔑 لوحة التحكم
+          </a>
+        ) : (
+          <span
+            role="presentation"
+            onClick={() => {
+              // hidden owner entry: 5 quick taps. Customers never see anything here.
+              const now = Date.now();
+              const t = (ownerTapRef.current.t && now - ownerTapRef.current.t < 2500 ? ownerTapRef.current.n : 0) + 1;
+              ownerTapRef.current = { n: t, t: now };
+              if (t >= 5) {
+                ownerTapRef.current = { n: 0, t: 0 };
+                navigate(ownerHref);
+              }
+            }}
+            className="inline-block w-16 h-6 select-none"
+          />
+        )}
+      </div>
+    )}
+    </>
   );
 };
