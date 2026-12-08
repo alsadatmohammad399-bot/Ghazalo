@@ -141,7 +141,7 @@
       document.getElementById("phone").focus();
       return;
     }
-    var msg = "أهلاً غزالو، أنا من مطعم " + rest + "، عايز أفعّل المنيو الشهري بـ 600 جنيه. رقمي: " + phone;
+    var msg = "أهلاً غزالو، أنا من " + rest + "، عايز أفعّل المنيو الشهري بـ 600 جنيه. رقمي: " + phone;
     hint.textContent = "بنفتح واتساب…";
     window.location.href = "https://wa.me/" + WA + "?text=" + encodeURIComponent(msg);
   });
