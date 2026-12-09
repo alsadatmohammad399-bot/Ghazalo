@@ -528,7 +528,7 @@ export async function approveAndActivateShop(shopId: string, days = 30): Promise
   }
 }
 
-export async function extendTrialShop(shopId: string, days = 7): Promise<void> {
+export async function extendTrialShop(shopId: string, days = 2): Promise<void> {
   const path = `shops/${shopId}`;
   try {
     const trialEndsAt = Date.now() + days * 24 * 60 * 60 * 1000;

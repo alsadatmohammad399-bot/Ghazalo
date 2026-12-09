@@ -785,7 +785,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       if (action === 'trial') {
         const trialEndsAt = now + 48 * 60 * 60 * 1000;
         if (row.fromFirestore && isAdminEmail) {
-          await extendTrialShop(row.shopId, 7);
+          // 48 hours, matching the button label and the toast. Was 7 days.
+          await extendTrialShop(row.shopId, 2);
         }
         updateLocalRowShop(
           row,
