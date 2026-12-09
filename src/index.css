@@ -911,3 +911,94 @@ html{-webkit-tap-highlight-color:transparent;scroll-behavior:smooth}
 .sw-cartn{position:absolute;top:-6px;inset-inline-end:-10px;min-width:16px;height:16px;border-radius:999px;background:#A9813F;color:#fff;font-size:9.5px;font-weight:900;display:flex;align-items:center;justify-content:center;padding:0 3px}
 .sw-card div.flex.flex-wrap.gap-1 > button{background:#FBF3E3;border-color:#EDDFC4;color:#8A6A1C;font-weight:900}
 .sw-card div.flex.flex-wrap.gap-1 > button:hover{background:#F5E7CB}
+
+/* ---- Approved press motion: buttons grow and glow on press instead of shrinking ---- */
+.btn,
+.sw-add,
+.sw-empty button,
+.sw-bottom button,
+.sw-bottom a {
+  transition: transform .18s cubic-bezier(.34,1.56,.64,1), box-shadow .18s ease, background-color .18s ease;
+  will-change: transform;
+  -webkit-tap-highlight-color: transparent;
+}
+.btn:active,
+.sw-add:active,
+.sw-empty button:active,
+.sw-bottom button:active {
+  transform: scale(1.06);
+  box-shadow: 0 0 0 6px rgba(34,197,94,.20), 0 12px 24px -10px rgba(21,128,61,.55);
+}
+.sw-add:active {
+  box-shadow: 0 0 0 6px rgba(169,129,63,.24), 0 12px 24px -10px rgba(169,129,63,.62);
+}
+.sw-bottom button:active,
+.sw-bottom a:active {
+  box-shadow: 0 0 0 5px rgba(169,129,63,.16);
+}
+.btn:focus-visible,
+.sw-add:focus-visible,
+.sw-bottom button:focus-visible {
+  outline: none;
+  transform: scale(1.04);
+  box-shadow: 0 0 0 6px rgba(34,197,94,.20), 0 12px 24px -10px rgba(21,128,61,.5);
+}
+
+/* ---- Menu cards rise as they come into view while scrolling ---- */
+@keyframes gz-card-rise {
+  from { opacity: 0; transform: translateY(16px) scale(.985); }
+  to   { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  @supports (animation-timeline: view()) {
+    .sw-card {
+      animation: gz-card-rise linear both;
+      animation-timeline: view();
+      animation-range: entry 5% entry 55%;
+    }
+  }
+  @supports not (animation-timeline: view()) {
+    .sw-card { animation: gz-card-rise .45s ease-out both; }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sw-card { animation: none !important; }
+}
+
+/* ---- Same approved motion on the menu theme used by live shops (ak-*) ---- */
+.ak-add,
+.ak-btn,
+.ak-ic,
+.ak-pin-cart,
+.ak-sz button {
+  transition: transform .18s cubic-bezier(.34,1.56,.64,1), box-shadow .18s ease, background-color .18s ease;
+  will-change: transform;
+  -webkit-tap-highlight-color: transparent;
+}
+.ak-add:active,
+.ak-btn:active,
+.ak-ic:active,
+.ak-pin-cart:active,
+.ak-sz button:active {
+  transform: scale(1.06);
+  box-shadow: 0 0 0 6px rgba(169,129,63,.22), 0 12px 24px -10px rgba(169,129,63,.6);
+}
+.ak-btn.gold:active,
+.ak-add:active {
+  box-shadow: 0 0 0 6px rgba(169,129,63,.26), 0 14px 26px -10px rgba(169,129,63,.68);
+}
+@media (prefers-reduced-motion: no-preference) {
+  @supports (animation-timeline: view()) {
+    .ak-row {
+      animation: gz-card-rise linear both;
+      animation-timeline: view();
+      animation-range: entry 5% entry 55%;
+    }
+  }
+  @supports not (animation-timeline: view()) {
+    .ak-row { animation: gz-card-rise .45s ease-out both; }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ak-row { animation: none !important; }
+}
