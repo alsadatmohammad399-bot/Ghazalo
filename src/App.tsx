@@ -20,7 +20,7 @@ import {
   subscribeToTables,
 } from './services/firestoreService';
 const ExplorePage = React.lazy(() => import('./pages/ExplorePage').then((m) => ({ default: m.ExplorePage })));
-import { getShopAccessState } from './utils/calculations';
+import { getShopAccessState, isDemoStore } from './utils/calculations';
 import { OrderSoundBadge } from './components/OrderSoundBadge';
 import { fetchInboxOrders, fetchOrderSeq, playOrderBeep, postPosOrder, pushOrderStatus } from './utils/orderInbox';
 import { getShopDisplayName, tx, useUiLang } from './utils/uiLang';
@@ -1047,6 +1047,7 @@ function AppShell({
           shop={resolvedPublic.shop}
           products={resolvedPublic.products}
           initialTableLabel={qrTableLabel}
+          isDemo={isDemoStore(resolvedPublic.shop)}
           isFallbackMenu={isFallbackMenu}
           isLoading={isPublicMenuLoading}
           onCreateFreeStore={() => {

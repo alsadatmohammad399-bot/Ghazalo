@@ -210,22 +210,6 @@ export const TRIAL_END_OVERRIDES: Record<string, number> = {
   // never shorten one, and no shop needs an extension right now.
 };
 
-/**
- * Prospect demos whose public menu must always open, whatever their trial date says.
- * A prospect following an ad link must never land on the activation screen.
- * شعبي (shaby) is deliberately NOT here: the owner chose to leave it closed.
- */
-export const ALWAYS_OPEN_SLUGS: readonly string[] = ['whmy']; // حضرموت الشروق
-
-/** True when this shop's public menu must always open (prospect demo on show). */
-export function isAlwaysOpenStore(shop?: Shop | null): boolean {
-  if (!shop) return false;
-  const keys = [shop.storeSlug, shop.id]
-    .map((key) => String(key || '').trim().toLowerCase())
-    .filter(Boolean);
-  return keys.some((key) => ALWAYS_OPEN_SLUGS.includes(key));
-}
-
 export function trialEndOverrideFor(shop?: Shop | null): number {
   if (!shop) return 0;
   const keys = [shop.storeSlug, shop.id]
@@ -239,14 +223,15 @@ export function trialEndOverrideFor(shop?: Shop | null): number {
   return 0;
 }
 
+/**
+ * The showcase demo shop, and the only deliberate exception to the activation gate.
+ * A restaurant owner being shown the product must never meet a payment screen, so this
+ * one shop is permanently open and its orders never leave the browser. It is a fixed
+ * decision, not a temporary exemption. Every other shop, including a shop still inside
+ * its own trial, follows its own dates: when a trial ends, the menu closes.
+ */
 export const DEMO_STORE_SLUGS: readonly string[] = [
-  'shaby', // شعبي - his own shop
-  'bytza-famyly', // بيتزا فاميلي - his own shop
-  // دلع كرشك (dla-krshkr-m) is a real shop with a real trial: it must expire on time, so it is not a demo.
-  'whmy', // حضرموت الشروق - prospect demo
-  'demo-nakheel', // مطعم النخيل - demo used in the explainer
-  'srytest8667', // سرايا تجربة - test shop
-  'tstrace221040', // تجربة - test shop
+  'demo', // مطعم النخيل - منيو تجريبي (غزالو)
 ];
 
 /** True when this shop is a demo: a `demo` flag on the shop data, or a slug in the list above. */
@@ -354,18 +339,6 @@ export function getShopAccessState(shop: Shop): ShopAccessState {
 
   // Trial period (48 hours). A shop-level override wins over the record's own date.
   const trialEnds = trialEndOverrideFor(shop) || shop.trialEndsAt || 0;
-  if (isAlwaysOpenStore(shop)) {
-    return {
-      isActive: true,
-      reason: 'active',
-      isDemo: true,
-      daysLeft: 0,
-      hoursLeft: 0,
-      isExpiringSoon: false,
-      expiresAt: trialEnds,
-      expirationDateFormatted: formatArabicDate(trialEnds),
-    };
-  }
   if (!trialEnds || now >= trialEnds) {
     // A demo shop with no trial on record stays open so a prospect never meets a payment screen.
     // A real trial end always wins: once a shop has a trial date, the menu closes on that date,

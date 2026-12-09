@@ -106,7 +106,7 @@ import {
   formatMoney,
   getShopAccessState,
   getShopThemeHex,
-  isAlwaysOpenStore,
+  isDemoStore,
 } from '../utils/calculations';
 import {
   sortMenuCategories,
@@ -262,12 +262,16 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
   const [pendingWaUrl, setPendingWaUrl] = useState<string | null>(null);
   const [checkoutOpen, setCheckoutOpen] = useState(false);
 
+  // The showcase demo shop (slug in DEMO_STORE_SLUGS) behaves like a demo wherever it is
+  // opened from: no activation gate, and its orders stay in the browser instead of being sent.
+  const isDemoShop = isDemo || isDemoStore(shop);
+
   // ===== Menu analytics (what the restaurant owner sees on the dashboard) =====
   // Only the public menu page turns this on, so previews, demo shops and the owner's own
   // dashboard view never inflate the numbers. One count per tab session (see menuAnalytics).
   const analyticsOn =
     trackAnalytics &&
-    !isDemo &&
+    !isDemoShop &&
     !viewOnly &&
     !isFallbackMenu &&
     !isLoading &&
@@ -1022,7 +1026,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
       return;
     }
 
-    if (!isDemo && !isAlwaysOpenStore(shop) && !getShopAccessState(shop).isActive) {
+    if (!isDemoShop && !getShopAccessState(shop).isActive) {
       setCheckoutError(
         tx(
           isEn,
@@ -1052,13 +1056,13 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
       return;
     }
 
-    if (!isDemo && isVfc && !payRef.trim() && !payFile) {
+    if (!isDemoShop && isVfc && !payRef.trim() && !payFile) {
       setCheckoutError(tx(isEn, 'حوّل المبلغ على رقم فودافون كاش، وبعدين ارفع صورة التحويل أو اكتب رقم العملية.', 'Transfer the amount to the Vodafone Cash number, then attach the transfer screenshot or type the reference.'));
       return;
     }
     // After the order is saved we send this same tab straight to WhatsApp (works on Android/iOS;
     // window.open after async work gets blocked). The order is marked confirmed right before that.
-    const wantWa = !isDemo && Boolean(shop.whatsapp);
+    const wantWa = !isDemoShop && Boolean(shop.whatsapp);
     setSubmitting(true);
     try {
       const itemSummary = cartItems.map(
@@ -1068,7 +1072,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
 
       // If WhatsApp opened from the tap the order is confirmed right now; if the browser blocked it, it waits for the button.
       const awaitWa = wantWa;
-      const awaitPay = !isDemo && isVfc;
+      const awaitPay = !isDemoShop && isVfc;
       const basePayload = {
         shopId: shop.id,
         shopOwnerId: shop.ownerId,
@@ -1125,7 +1129,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
 
       let created: Order;
       let syncWa = false;
-      if (isDemo) {
+      if (isDemoShop) {
         created = makeLocalOrder();
       } else if (awaitWa && !awaitPay) {
         // Save in the background (survives leaving the page) and jump to WhatsApp inside this same tap.
@@ -1321,7 +1325,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
     );
   }
 
-  if (!isDemo && !viewOnly && !isAlwaysOpenStore(shop) && !shopAccess.isActive) {
+  if (!isDemoShop && !viewOnly && !shopAccess.isActive) {
     const waText = encodeURIComponent(
       `مرحباً إدارة غزالة، أرغب في تفعيل ${
         selectedPlan === 'monthly'
@@ -4014,7 +4018,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
                   }
                 )}
               </div>
-              {isVfc && !isDemo && (
+              {isVfc && !isDemoShop && (
                 <div className="rounded-2xl border-[1.5px] border-[#FCD34D] bg-[#FEF3C7] text-[#92400E] p-3 space-y-2">
                   <div className="text-sm font-black">
                     {tx(isEn, 'حوّل', 'Transfer')} {formatMoney(totals.total, shop.country, undefined, isEn)}{' '}
@@ -4208,7 +4212,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
               </div>
             )}
 
-            {!isDemo && !toWhatsAppNumber(shop.whatsapp) && (
+            {!isDemoShop && !toWhatsAppNumber(shop.whatsapp) && (
               <div className="rounded-[16px] bg-[#FEF3C7] border border-[#F59E0B] p-3 text-xs font-extrabold text-[#92400E]">
                 {tx(isEn, 'رقم واتساب المطعم لسه مش مضاف، فمش هيتفتح واتساب بعد الطلب. الطلب هيتسجل عند المطعم، وصاحب المطعم لازم يضيف الرقم من الإعدادات.', 'This restaurant has not added its WhatsApp number yet, so WhatsApp will not open after ordering. Your order is still recorded; the owner must add the number in settings.')}
               </div>
