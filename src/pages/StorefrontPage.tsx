@@ -106,6 +106,7 @@ import {
   formatMoney,
   getShopAccessState,
   getShopThemeHex,
+  isAlwaysOpenStore,
 } from '../utils/calculations';
 import {
   sortMenuCategories,
@@ -1021,7 +1022,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
       return;
     }
 
-    if (!isDemo && !getShopAccessState(shop).isActive) {
+    if (!isDemo && !isAlwaysOpenStore(shop) && !getShopAccessState(shop).isActive) {
       setCheckoutError(
         tx(
           isEn,
@@ -1320,7 +1321,7 @@ export const StorefrontPage: React.FC<StorefrontPageProps> = ({
     );
   }
 
-  if (!isDemo && !viewOnly && !shopAccess.isActive) {
+  if (!isDemo && !viewOnly && !isAlwaysOpenStore(shop) && !shopAccess.isActive) {
     const waText = encodeURIComponent(
       `مرحباً إدارة غزالة، أرغب في تفعيل ${
         selectedPlan === 'monthly'

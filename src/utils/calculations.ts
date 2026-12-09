@@ -204,8 +204,27 @@ export interface ShopAccessState {
  * from here (its snapshot is owned by the merchant login). Remove an entry once the real record is set.
  */
 export const TRIAL_END_OVERRIDES: Record<string, number> = {
-  'dla-krshkr-m': 1796594400000, // دلع كرشك — trial ends 2026-12-07 00:00 Cairo
+  // Empty on purpose. The دلع كرشك entry that used to live here pinned its trial to
+  // 2026-12-07 while the shop's own record runs to 2026-12-13, which closed a live menu
+  // six days early. An override may now only EXTEND a trial (see trialEndOverrideFor),
+  // never shorten one, and no shop needs an extension right now.
 };
+
+/**
+ * Prospect demos whose public menu must always open, whatever their trial date says.
+ * A prospect following an ad link must never land on the activation screen.
+ * شعبي (shaby) is deliberately NOT here: the owner chose to leave it closed.
+ */
+export const ALWAYS_OPEN_SLUGS: readonly string[] = ['whmy']; // حضرموت الشروق
+
+/** True when this shop's public menu must always open (prospect demo on show). */
+export function isAlwaysOpenStore(shop?: Shop | null): boolean {
+  if (!shop) return false;
+  const keys = [shop.storeSlug, shop.id]
+    .map((key) => String(key || '').trim().toLowerCase())
+    .filter(Boolean);
+  return keys.some((key) => ALWAYS_OPEN_SLUGS.includes(key));
+}
 
 export function trialEndOverrideFor(shop?: Shop | null): number {
   if (!shop) return 0;
@@ -214,7 +233,8 @@ export function trialEndOverrideFor(shop?: Shop | null): number {
     .filter(Boolean);
   for (const key of keys) {
     const value = TRIAL_END_OVERRIDES[key];
-    if (value) return value;
+    // An override may extend a trial but never end one before the shop's own recorded date.
+    if (value) return Math.max(value, Number(shop.trialEndsAt) || 0);
   }
   return 0;
 }
@@ -334,6 +354,18 @@ export function getShopAccessState(shop: Shop): ShopAccessState {
 
   // Trial period (48 hours). A shop-level override wins over the record's own date.
   const trialEnds = trialEndOverrideFor(shop) || shop.trialEndsAt || 0;
+  if (isAlwaysOpenStore(shop)) {
+    return {
+      isActive: true,
+      reason: 'active',
+      isDemo: true,
+      daysLeft: 0,
+      hoursLeft: 0,
+      isExpiringSoon: false,
+      expiresAt: trialEnds,
+      expirationDateFormatted: formatArabicDate(trialEnds),
+    };
+  }
   if (!trialEnds || now >= trialEnds) {
     // A demo shop with no trial on record stays open so a prospect never meets a payment screen.
     // A real trial end always wins: once a shop has a trial date, the menu closes on that date,
