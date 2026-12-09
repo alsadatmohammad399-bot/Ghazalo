@@ -3755,7 +3755,9 @@ async function startServer() {
   // Mirrors TRIAL_END_OVERRIDES in src/utils/calculations.ts: a shop-level trial end that wins over
   // the snapshot's own date. Keep the two lists in step.
   const SEO_TRIAL_END_OVERRIDES: Record<string, number> = {
-    'dla-krshkr-m': 1796594400000,
+    // Empty on purpose, same as TRIAL_END_OVERRIDES in the app. The old دلع كرشك entry pinned the
+    // trial to 2026-12-07 while the shop's own record runs to 2026-12-13, which kept a live menu out
+    // of the sitemap and the shop index. An override may only extend a trial, never shorten it.
   };
 
   // A shop belongs in search results (and in the sitemap and the index) only while a visitor
@@ -3777,7 +3779,7 @@ async function startServer() {
       const paidEnd = Number(shop.subscriptionExpiresAt) || 0;
       return !paidEnd || paidEnd > Date.now();
     }
-    const trialEnd = SEO_TRIAL_END_OVERRIDES[slug] || Number(shop.trialEndsAt) || 0;
+    const trialEnd = Math.max(SEO_TRIAL_END_OVERRIDES[slug] || 0, Number(shop.trialEndsAt) || 0);
     if (trialEnd && Date.now() >= trialEnd) return false;
     return true;
   };
@@ -4018,11 +4020,71 @@ async function startServer() {
     res.send(buildShopIndexHtml());
   });
 
+  // Login and signup are the same app shell, but each URL gets its own title and description in the
+  // HTML itself, so Google does not see the landing page's meta on every route.
+  type ShellMeta = { title: string; desc: string; robots: string; canonical?: string };
+  const buildShellHtml = (m: ShellMeta): string => {
+    let html = INDEX_HTML;
+    html = html.replace(/<title>[^<]*<\/title>/, `<title>${escHtml(m.title)}</title>`);
+    html = html.replace(
+      /<meta name="description" content="[^"]*" \/>/,
+      `<meta name="description" content="${escHtml(m.desc)}" />`
+    );
+    html = html.replace(
+      /<meta property="og:title" content="[^"]*" \/>/,
+      `<meta property="og:title" content="${escHtml(m.title)}" />`
+    );
+    html = html.replace(
+      /<meta property="og:description" content="[^"]*" \/>/,
+      `<meta property="og:description" content="${escHtml(m.desc)}" />`
+    );
+    html = html.replace(
+      /<meta name="robots" content="[^"]*" \/>/,
+      `<meta name="robots" content="${m.robots}" />`
+    );
+    if (m.canonical) {
+      html = html.replace(
+        /<meta property="og:url" content="[^"]*" \/>/,
+        `<meta property="og:url" content="${m.canonical}" />`
+      );
+      html = html.replace(
+        /<link rel="canonical" href="[^"]*" \/>/,
+        `<link rel="canonical" href="${m.canonical}" />`
+      );
+    }
+    return html;
+  };
+
+  const SHELL_PAGES: Record<string, ShellMeta> = {
+    '/login': {
+      title: 'تسجيل الدخول | غزالو — منيو إلكتروني وكاشير',
+      desc: 'ادخل على حساب مطعمك في غزالو بالجيميل أو رقم الموبايل، وتابع منيوك وطلباتك والكاشير من أي جهاز.',
+      robots: 'index, follow',
+      canonical: `${SEO_ORIGIN}/login`,
+    },
+    '/signup': {
+      title: 'أنشئ منيو مطعمك مجاناً — تجربة 48 ساعة | غزالو',
+      desc: 'سجّل مطعمك على غزالو في دقايق: منيو إلكتروني برابط وQR، طلبات على واتساب، وكاشير — تجربة 48 ساعة بدون بطاقة بنكية.',
+      robots: 'index, follow',
+      canonical: `${SEO_ORIGIN}/signup`,
+    },
+  };
+
+  for (const [shellPath, shellMeta] of Object.entries(SHELL_PAGES)) {
+    app.get([shellPath, `${shellPath}/`], (_req: Request, res: Response) => {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=0, s-maxage=300');
+      res.send(buildShellHtml(shellMeta));
+    });
+  }
+
   app.get('/sitemap.xml', (_req: Request, res: Response) => {
     const base = SEO_ORIGIN;
     const urls: Array<{ loc: string; lastmod?: number; priority?: string }> = [
       { loc: `${base}/`, priority: '1.0' },
       { loc: `${base}/restaurants`, priority: '0.9' },
+      { loc: `${base}/signup`, priority: '0.8' },
+      { loc: `${base}/login`, priority: '0.5' },
     ];
     const menus = serverRegistry.publicMenus || {};
     for (const slug of seoLiveSlugs()) {

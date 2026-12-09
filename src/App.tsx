@@ -6,6 +6,7 @@ import {
   useLocation,
   useNavigate,
 } from 'react-router-dom';
+import { applyPageMeta } from './utils/pageMeta';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
 import { Globe, Lock, LogOut, Mail, MessageCircle, RefreshCw } from 'lucide-react';
 import { auth } from './firebase';
@@ -1620,12 +1621,23 @@ function AppRouter() {
   );
 }
 
+// Keeps the document head in step with client-side navigation: the server sends the right meta for
+// the first load, and this covers moving between routes without a reload.
+function RouteMeta() {
+  const location = useLocation();
+  useEffect(() => {
+    applyPageMeta(location.pathname);
+  }, [location.pathname]);
+  return null;
+}
+
 export default function App() {
   const cm = window.location.pathname.match(/^\/c\/([A-Za-z0-9_-]{1,128})\/([A-Za-z0-9_-]{20,128})\/?$/);
   if (cm) return <React.Suspense fallback={<PlatformLoader />}><CashierLinkPage shopId={cm[1]} linkKey={cm[2]} /></React.Suspense>;
   return (
     <ErrorBoundary>
       <BrowserRouter>
+        <RouteMeta />
         <React.Suspense fallback={<PlatformLoader />}>
           <AppRouter />
         </React.Suspense>

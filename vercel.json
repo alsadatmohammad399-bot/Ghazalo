@@ -26,6 +26,14 @@
       "destination": "/api/index.ts"
     },
     {
+      "source": "/login",
+      "destination": "/api/index.ts"
+    },
+    {
+      "source": "/signup",
+      "destination": "/api/index.ts"
+    },
+    {
       "source": "/__/auth/(.*)",
       "destination": "https://gen-lang-client-0665982165.firebaseapp.com/__/auth/$1"
     },
@@ -39,6 +47,42 @@
     }
   ],
   "headers": [
+    {
+      "source": "/dashboard",
+      "headers": [
+        {
+          "key": "X-Robots-Tag",
+          "value": "noindex, nofollow"
+        }
+      ]
+    },
+    {
+      "source": "/admin",
+      "headers": [
+        {
+          "key": "X-Robots-Tag",
+          "value": "noindex, nofollow"
+        }
+      ]
+    },
+    {
+      "source": "/dashboard/(.*)",
+      "headers": [
+        {
+          "key": "X-Robots-Tag",
+          "value": "noindex, nofollow"
+        }
+      ]
+    },
+    {
+      "source": "/admin/(.*)",
+      "headers": [
+        {
+          "key": "X-Robots-Tag",
+          "value": "noindex, nofollow"
+        }
+      ]
+    },
     {
       "source": "/(index.html|sw.js|registerSW.js|workbox-.*\\.js|manifest.webmanifest)",
       "headers": [
