@@ -3791,6 +3791,34 @@ async function startServer() {
       .sort();
   };
 
+  // IndexNow is the open protocol Bing, Yandex, Seznam and Naver use to hear about a new or changed
+  // URL within minutes instead of waiting for their next crawl. The key file at public/<key>.txt
+  // proves we own the host. Google does not take part in IndexNow, and its old sitemap ping
+  // endpoint was retired, so nothing here reaches Google.
+  const INDEXNOW_KEY = '8f4c2d1e7b6a49f0a3c5e9d2b7f14a68';
+  const pingIndexNow = async (urls: string[]): Promise<void> => {
+    const list = urls.filter((u) => u.startsWith(SEO_ORIGIN)).slice(0, 100);
+    if (!list.length) return;
+    try {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 4000);
+      await fetch('https://api.indexnow.org/indexnow', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify({
+          host: 'ghazalo.vercel.app',
+          key: INDEXNOW_KEY,
+          keyLocation: `${SEO_ORIGIN}/${INDEXNOW_KEY}.txt`,
+          urlList: list,
+        }),
+        signal: ctl.signal,
+      });
+      clearTimeout(timer);
+    } catch {
+      // Best effort only: the sitemap stays the source of truth.
+    }
+  };
+
   const buildShopMenuHtml = (slug: string, snap: PublicMenuSnapshot): string => {
     const seo = shopSeo(slug, snap);
     const shop = (snap.shop || {}) as Record<string, unknown>;
@@ -4105,6 +4133,7 @@ async function startServer() {
         .join('\n') +
       '\n</urlset>\n';
     res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=0, s-maxage=120');
     res.send(xml);
   });
 
@@ -4314,6 +4343,14 @@ async function startServer() {
       };
     }
     persistRegistryState(serverRegistry);
+    // A menu just went live or changed: tell the IndexNow engines straight away. Google has no ping
+    // endpoint any more and learns about the page from the sitemap and the shop index on its next
+    // crawl. Fire and forget, so a search-engine hiccup can never delay or break a merchant's save.
+    void pingIndexNow([
+      `${SEO_ORIGIN}/menu/${encodeURIComponent(storeSlug)}`,
+      `${SEO_ORIGIN}/sitemap.xml`,
+      `${SEO_ORIGIN}/restaurants`,
+    ]);
     // Warm the AI photo cache for this menu's pollinations images: each self-call lands
     // on a (usually different) serverless instance with its own egress IP, so generations
     // run in parallel despite pollinations' per-IP free limit. Bounded hard so the save
