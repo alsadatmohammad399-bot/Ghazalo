@@ -26,6 +26,14 @@
       "destination": "/api/index.ts"
     },
     {
+      "source": "/__/auth/(.*)",
+      "destination": "https://gen-lang-client-0665982165.firebaseapp.com/__/auth/$1"
+    },
+    {
+      "source": "/__/firebase/(.*)",
+      "destination": "https://gen-lang-client-0665982165.firebaseapp.com/__/firebase/$1"
+    },
+    {
       "source": "/(.*)",
       "destination": "/index.html"
     }
