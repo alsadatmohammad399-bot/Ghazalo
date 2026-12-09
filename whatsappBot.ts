@@ -7,7 +7,7 @@ import { GoogleGenAI } from '@google/genai';
 // Optional: WHATSAPP_BOT_ENABLED=0 to pause, UPSTASH_REDIS_REST_URL/TOKEN (or KV_*) for chat memory.
 
 const SITE = 'https://ghazalo.vercel.app/';
-const CONTACT = 'لو محتاج تكلم محمد مباشرة: واتساب 01015861991 (https://wa.me/201015861991)';
+const CONTACT = 'لو محتاج تكلم محمد مباشرة: واتساب 01092907531 (https://wa.me/201092907531)';
 const HUMAN_RE = /محمد|شخص|بشري|موظف|اكلم|أكلم|كلمني|اتصل|مشكل|شكوى|human|agent|person|call me|speak/i;
 const GRAPH = 'https://graph.facebook.com/v23.0';
 
@@ -137,7 +137,7 @@ async function aiReply(history: Turn[], userText: string): Promise<string> {
 const FALLBACK = `أهلاً بيك 👋 معاك مساعد غزالو.
 غزالو منصة منيو إلكتروني وكاشير وفواتير للمطاعم والكافيهات، وعندك 48 ساعة تجربة مجانية.
 ابدأ من هنا: ${SITE}
-\n\n${'لو محتاج تكلم محمد مباشرة: واتساب 01015861991 (https://wa.me/201015861991)'}`;
+\n\n${'لو محتاج تكلم محمد مباشرة: واتساب 01092907531 (https://wa.me/201092907531)'}`;
 
 async function handleMessage(msg: { id: string; from: string; type: string; text?: { body: string } }, name?: string) {
   if (await seen(msg.id)) return;
@@ -280,7 +280,7 @@ const PRIVACY_HTML = `<!doctype html><html lang="ar" dir="rtl"><head><meta chars
 <h2>مين بيشوفها</h2>
 <p>صاحب المنصة (محمد) بس. وبنستخدم خدمات تشغيل لازمة للخدمة: واتساب/ميتا لإرسال واستقبال الرسايل، وجوجل (Gemini) لتوليد الردود الآلية، واستضافة Vercel وقاعدة بيانات Upstash لحفظ البيانات.</p>
 <h2>مدة الحفظ والحذف</h2>
-<p>بنحتفظ برسايل المحادثة طالما محتاجينها لخدمتك. تقدر تطلب حذف بياناتك في أي وقت بإرسال رسالة على واتساب 01015861991 وهنحذفها.</p>
+<p>بنحتفظ برسايل المحادثة طالما محتاجينها لخدمتك. تقدر تطلب حذف بياناتك في أي وقت بإرسال رسالة على واتساب 01092907531 وهنحذفها.</p>
 <h2>تواصل معانا</h2>
-<p>محمد من غزالو: واتساب 01015861991</p>
+<p>محمد من غزالو: واتساب 01092907531</p>
 </body></html>`;

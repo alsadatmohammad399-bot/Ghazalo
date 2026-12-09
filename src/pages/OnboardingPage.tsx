@@ -440,7 +440,7 @@ export const OnboardingPage: React.FC<OnboardingPageProps> = ({
       // Never show raw technical errors (they can leak account details like the email).
       console.error('Onboarding save failed', err);
       setAiError(
-        'حصلت مشكلة أثناء حفظ المتجر. اتأكد من الإنترنت وجرّب مرة تانية، ولو المشكلة استمرت كلمنا على واتساب 01015861991 وهنظبطهالك فوراً.'
+        'حصلت مشكلة أثناء حفظ المتجر. اتأكد من الإنترنت وجرّب مرة تانية، ولو المشكلة استمرت كلمنا على واتساب 01092907531 وهنظبطهالك فوراً.'
       );
     } finally {
       setSavingShop(false);

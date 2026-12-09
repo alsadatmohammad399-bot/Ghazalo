@@ -59,7 +59,7 @@ export const DEMO_STORES: DemoStoreEntry[] = [
     city: 'القاهرة',
     address: 'وسط البلد - القاهرة',
     bio: 'أشهى المأكولات والمشويات المصرية الطازجة يومياً.',
-    whatsapp: '201015861991',
+    whatsapp: '201092907531',
     items: DEFAULT_DEMO_MENU_ITEMS,
   },
   {
@@ -69,7 +69,7 @@ export const DEMO_STORES: DemoStoreEntry[] = [
     city: 'القاهرة',
     address: 'وسط البلد - القاهرة',
     bio: 'أشهى المأكولات والمشويات المصرية الطازجة يومياً.',
-    whatsapp: '201015861991',
+    whatsapp: '201092907531',
     items: DEFAULT_DEMO_MENU_ITEMS,
   },
   {
@@ -79,7 +79,7 @@ export const DEMO_STORES: DemoStoreEntry[] = [
     city: 'القاهرة',
     address: 'وسط البلد - شارع 26 يوليو',
     bio: 'أشهر ساندوتشات وأطباق الكبدة والسجق والمشويات في مصر.',
-    whatsapp: '201015861991',
+    whatsapp: '201092907531',
     items: DEFAULT_DEMO_MENU_ITEMS,
   },
   {
@@ -89,7 +89,7 @@ export const DEMO_STORES: DemoStoreEntry[] = [
     city: 'القاهرة',
     address: 'مدينة نصر - شارع عباس العقاد',
     bio: 'كشري مصري أصلي وطواجن ومشويات طازجة.',
-    whatsapp: '201015861991',
+    whatsapp: '201092907531',
     items: DEFAULT_DEMO_MENU_ITEMS,
   },
 ];
@@ -217,7 +217,7 @@ export function buildFallbackStoreForSlug(rawSlug: string): {
     acceptOrders: true,
     paymentMethods: ['نقداً', 'فودافون كاش', 'انستاباي'],
     bio: 'منيو رقمي تفاعلي عبر غزالو — اطلب مباشرة بسهولة.',
-    whatsapp: '201015861991',
+    whatsapp: '201092907531',
     isOpen: true,
     subscriptionStatus: 'trial',
     trialEndsAt: now + 48 * 60 * 60 * 1000,
