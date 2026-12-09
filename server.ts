@@ -3784,10 +3784,12 @@ async function startServer() {
     return true;
   };
 
+  // Slugs that are not real restaurants and must never be advertised to search engines.
+  const NON_LISTED_SLUGS = new Set(['demo']);
   const seoLiveSlugs = (): string[] => {
     const menus = serverRegistry.publicMenus || {};
     return Object.keys(menus)
-      .filter((slug) => shopSeoLive(menus[slug]))
+      .filter((slug) => shopSeoLive(menus[slug]) && !NON_LISTED_SLUGS.has(slug))
       .sort();
   };
 
